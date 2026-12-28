@@ -1,0 +1,76 @@
+# L2SKD OpenAI-Compatible Gemini Router
+
+Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Free-tier** high-quota models across three coordinated pools:
+
+1. **REST Pool**
+   - **`fast` (Gemma 4 Pool):** `gemma-4-31b-it` + `gemma-4-26b-a4b-it` — **28.8K RPD** combined (soft-capped at **14K TPM/model** to avoid `429`). Automatically folds `system` messages into the first `user` message.
+   - **`balanced` (Flash Lite Pool):** `gemini-3.5-flash-lite` + `gemini-3.1-flash-lite` — **1K RPD**, **250K TPM/model**, 1M context, `tools`, JSON schema, multimodal vision, thinking.
+   - **`smart` (20-RPD Pool):** `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3-flash`, `gemini-helium`, `gemini-2.5-flash-lite`.
+   - **Embeddings:** `gemini-embedding-2` and `gemini-embedding-001` (strictly **no** cross-space fallback).
+   - **Audio STT:** `gemini-transcribe-1` → `gemini-3.5-flash-lite` → `gemini-transcribe-live-1` (Unlimited RPD via WS).
+2. **Smart Routing (`model="auto"`)**
+   - Fast deterministic rules (`tools` / JSON schema / vision / `>7.5K` tokens → `balanced`, tiny greetings → `fast`).
+   - Semantic routing via **Gemini Decisions API** (`models/gemini-decision-2` → `models/gemini-decision-1`, **20K RPD / 400 RPM**, 0 output tokens) with 5-minute TTL cache & heuristic fallback.
+   - SQLite WAL-mode **RPM/TPM (60s sliding) + RPD (`America/Los_Angeles` midnight reset)** scheduler with per-`(key, model)` cooldowns and multi-key rotation.
+3. **Live API WebSocket Bridge (`model="unlimited-live"` / fallback)**
+   - Translates OpenAI HTTP/SSE `/v1/chat/completions` → `BidiGenerateContent` (`v1beta` WebSocket) across:
+     - `gemini-4-live` (Unlimited RPM/RPD, 65K TPM)
+     - `gemini-3.8-live` (Unlimited RPM/RPD, 65K TPM)
+     - `gemini-3.8-live-extended-thinking` (Unlimited RPM/RPD, 65K TPM, `thinking_level="MEDIUM"` UPPERCASE)
+     - `gemini-3.1-flash-live-preview` (Unlimited RPM/RPD, 65K TPM)
+     - `gemini-2.5-flash-native-audio-preview-12-2025` (Unlimited RPM/RPD, **1M TPM**)
+   - Requests `AUDIO` + `output_audio_transcription`, discards raw PCM audio, and streams transcript deltas as OpenAI SSE `chat.completion.chunk` events.
+
+## Public Deployment
+
+- **OpenAI Base URL:** `https://router.example.com/v1`
+- **Admin Dashboard:** `https://router.example.com/admin`
+- **Health Check:** `https://router.example.com/health`
+- **Host:** Proxmox VE node `<pve-node>` → LXC container (`l2skd-router`, `192.168.1.100:8000`)
+- **Tunnel:** Cloudflare Tunnel `<cloudflare-tunnel>` → `router.example.com` (proxied HTTPS)
+
+## Client Usage
+
+### Python (OpenAI SDK)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://router.example.com/v1",
+    api_key="YOUR_ROUTER_API_KEY",
+)
+
+resp = client.chat.completions.create(
+    model="auto",  # auto | fast | balanced | smart | unlimited-live | live-thinking
+    messages=[{"role": "user", "content": "Xin chào!"}],
+)
+print(resp.choices[0].message.content)
+```
+
+### curl (Streaming SSE)
+
+```bash
+curl -N https://router.example.com/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_ROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"unlimited-live","stream":true,"messages":[{"role":"user","content":"Say hello briefly."}]}'
+```
+
+## Response Transparency Headers
+
+Every `/v1/chat/completions` response includes:
+- `X-Router-Requested-Model`
+- `X-Router-Selected-Model`
+- `X-Router-Tier`
+- `X-Router-Transport` (`rest` or `live-ws`)
+- `X-Router-Classifier` (`rule`, `decision-api`, `cache`, `heuristic`, `explicit`)
+- `X-Router-Attempts`
+
+## Local Development & Tests
+
+```bash
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt pytest pytest-asyncio
+.venv\Scripts\pytest -v
+```

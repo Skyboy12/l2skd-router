@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>L2SKD Gemini Router — Admin Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182032;
+      --border: #253047;
+      --text: #e5ecf6;
+      --muted: #8ea0bd;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.45;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel);
+      position: sticky; top: 0; z-index: 10;
+    }
+    h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+    .sub { color: var(--muted); font-size: 12px; }
+    main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 18px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+    }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    input, select, textarea, button {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 8px 10px; font-size: 13px;
+    }
+    button { cursor: pointer; background: #1e3a5f; border-color: #2b548a; font-weight: 600; }
+    button:hover { background: #264b7a; }
+    button.danger { background: #4c1d24; border-color: #7f2936; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px;
+      border: 1px solid var(--border); background: var(--panel-2);
+    }
+    .badge.ok { color: var(--green); border-color: rgba(52,211,153,0.4); }
+    .badge.warn { color: var(--amber); border-color: rgba(251,191,36,0.4); }
+    .badge.err { color: var(--red); border-color: rgba(248,113,113,0.4); }
+    .bar { height: 6px; background: #1f2937; border-radius: 4px; overflow: hidden; min-width: 90px; }
+    .bar > div { height: 100%; background: var(--accent); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+    pre {
+      background: #080c12; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow: auto; max-height: 260px; font-size: 12px; margin: 10px 0 0;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>L2SKD OpenAI-Compatible Gemini Router</h1>
+      <div class="sub">REST Pool · Smart Routing (Decisions API) · Live API WS Bridge (Unlimited RPD)</div>
+    </div>
+    <div class="row">
+      <input id="adminToken" type="password" placeholder="Admin Token" style="width:180px" />
+      <button onclick="saveTokenAndLoad()">Unlock / Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="grid-4" id="summaryCards">
+      <div class="card"><div class="stat-label">Active Gemini Keys</div><div class="stat-val" id="statKeys">-</div></div>
+      <div class="card"><div class="stat-label">Active Cooldowns</div><div class="stat-val" id="statCooldowns">-</div></div>
+      <div class="card"><div class="stat-label">Decisions Classifier</div><div class="stat-val" id="statDecision">-</div></div>
+      <div class="card"><div class="stat-label">Live WS Fallback</div><div class="stat-val" id="statLive">-</div></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <strong>Runtime Controls &amp; Key Pool</strong>
+        <div class="row">
+          <label><input type="checkbox" id="toggleDecision" onchange="updateConfig()" /> Smart Decisions API</label>
+          <label><input type="checkbox" id="toggleLive" onchange="updateConfig()" /> Live WS Fallback</label>
+          <button onclick="clearCooldowns()">Clear Cooldowns</button>
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:12px;">
+        <input id="newKeyLabel" placeholder="Label (e.g. project-2)" style="width:160px" />
+        <input id="newKeyVal" type="password" placeholder="AIza... Gemini API key" style="flex:1; min-width:260px" />
+        <button onclick="addKey()">Add Key</button>
+      </div>
+      <div style="overflow:auto;">
+        <table>
+          <thead><tr><th>ID</th><th>Label</th><th>Key</th><th>Status</th><th>Reqs / Errs</th><th>Last Error</th><th>Actions</th></tr></thead>
+          <tbody id="keysBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <strong>Quick OpenAI Chat Tester</strong>
+      <div class="row" style="margin-top:10px;">
+        <input id="clientKey" type="password" placeholder="Router API Key (sk-l2skd-...)" style="width:240px" />
+        <select id="testModel">
+          <option value="auto">auto (Smart Router)</option>
+          <option value="fast">fast (Gemma 4 Pool)</option>
+          <option value="balanced">balanced (Flash Lite Pool)</option>
+          <option value="smart">smart (20-RPD Pool)</option>
+          <option value="unlimited-live">unlimited-live (WS Bridge)</option>
+          <option value="live-thinking">live-thinking (WS Thinking)</option>
+        </select>
+        <button onclick="runChatTest()">Send Test</button>
+      </div>
+      <textarea id="testPrompt" rows="2" style="width:100%; margin-top:8px;">Say hello in one short Vietnamese sentence.</textarea>
+      <pre id="testOutput">Waiting for test...</pre>
+    </div>
+
+    <div class="card">
+      <strong>Model Quota Meters (Aggregated Across Enabled Keys)</strong>
+      <div style="overflow:auto; margin-top:8px;">
+        <table>
+          <thead><tr><th>Model</th><th>Tier</th><th>Transport</th><th>RPM (60s)</th><th>TPM (60s)</th><th>RPD (Today PT)</th><th>Caps</th></tr></thead>
+          <tbody id="modelsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <strong>Recent Routed Requests</strong>
+      <div style="overflow:auto; margin-top:8px;">
+        <table>
+          <thead><tr><th>Time</th><th>Requested</th><th>Routed</th><th>Tier</th><th>Transport</th><th>Classifier</th><th>Status</th><th>Latency</th><th>Tokens</th><th>Attempts</th></tr></thead>
+          <tbody id="logsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const tokEl = document.getElementById('adminToken');
+    const cKeyEl = document.getElementById('clientKey');
+    tokEl.value = localStorage.getItem('l2skd_admin_token') || '';
+    cKeyEl.value = localStorage.getItem('l2skd_client_key') || '';
+
+    function headers() {
+      return { 'Content-Type': 'application/json', 'X-Admin-Token': tokEl.value.trim() };
+    }
+
+    async function saveTokenAndLoad() {
+      localStorage.setItem('l2skd_admin_token', tokEl.value.trim());
+      await refreshAll();
+    }
+
+    function fmtLimit(used, limit) {
+      if (limit === null || limit === undefined) return `${used} / ∞`;
+      return `${used} / ${limit}`;
+    }
+
+    function pct(used, limit) {
+      if (!limit) return 0;
+      return Math.min(100, Math.round((used / limit) * 100));
+    }
+
+    async function refreshAll() {
+      const [sRes, lRes] = await Promise.all([
+        fetch('/admin/api/status', { headers: headers() }),
+        fetch('/admin/api/logs?limit=50', { headers: headers() })
+      ]);
+      if (!sRes.ok) {
+        alert('Admin auth failed or error: HTTP ' + sRes.status);
+        return;
+      }
+      const status = await sRes.json();
+      const logs = lRes.ok ? (await lRes.json()).logs : [];
+
+      document.getElementById('statKeys').textContent = `${status.active_keys} / ${status.total_keys}`;
+      document.getElementById('statCooldowns').textContent = status.cooldowns.length;
+      document.getElementById('statDecision').textContent = status.config.enable_decision_classifier ? 'ON' : 'OFF';
+      document.getElementById('statLive').textContent = status.config.enable_live_fallback ? 'ON' : 'OFF';
+      document.getElementById('toggleDecision').checked = status.config.enable_decision_classifier;
+      document.getElementById('toggleLive').checked = status.config.enable_live_fallback;
+
+      const keysBody = document.getElementById('keysBody');
+      keysBody.innerHTML = status.keys.map(k => `
+        <tr>
+          <td class="mono">${k.id}</td>
+          <td>${k.label}</td>
+          <td class="mono">${k.masked_key}</td>
+          <td><span class="badge ${k.enabled ? 'ok' : 'warn'}">${k.enabled ? 'enabled' : 'disabled'}</span></td>
+          <td class="mono">${k.total_requests} / ${k.total_errors}</td>
+          <td class="mono" style="color:var(--red); max-width:260px;">${k.last_error || ''}</td>
+          <td class="row">
+            <button onclick="testKey(${k.id})">Test</button>
+            <button onclick="toggleKey(${k.id}, ${!k.enabled})">${k.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="danger" onclick="delKey(${k.id})">Delete</button>
+          </td>
+        </tr>`).join('');
+
+      const activeKeys = Math.max(1, status.active_keys);
+      const modelsBody = document.getElementById('modelsBody');
+      modelsBody.innerHTML = status.models.map(m => {
+        const rpmU = m.slots.reduce((a, s) => a + s.rpm_used, 0);
+        const tpmU = m.slots.reduce((a, s) => a + s.tpm_used, 0);
+        const rpdU = m.slots.reduce((a, s) => a + s.rpd_used, 0);
+        const rpmL = m.rpm_limit === null ? null : m.rpm_limit * activeKeys;
+        const tpmL = m.tpm_limit === null ? null : m.tpm_limit * activeKeys;
+        const rpdL = m.rpd_limit === null ? null : m.rpd_limit * activeKeys;
+        const caps = [
+          m.supports_tools ? 'tools' : '',
+          m.supports_json_schema ? 'json' : '',
+          m.supports_vision ? 'vision' : ''
+        ].filter(Boolean).join(', ');
+        return `
+          <tr>
+            <td class="mono">${m.id}</td>
+            <td><span class="badge">${m.tier}</span></td>
+            <td class="mono">${m.transport}</td>
+            <td><div class="mono">${fmtLimit(rpmU, rpmL)}</div><div class="bar"><div style="width:${pct(rpmU, rpmL)}%"></div></div></td>
+            <td><div class="mono">${fmtLimit(tpmU, tpmL)}</div><div class="bar"><div style="width:${pct(tpmU, tpmL)}%"></div></div></td>
+            <td><div class="mono">${fmtLimit(rpdU, rpdL)}</div><div class="bar"><div style="width:${pct(rpdU, rpdL)}%"></div></div></td>
+            <td class="sub">${caps || '-'}</td>
+          </tr>`;
+      }).join('');
+
+      const logsBody = document.getElementById('logsBody');
+      logsBody.innerHTML = logs.map(l => {
+        const t = new Date(l.ts * 1000).toLocaleTimeString();
+        const stCls = l.status_code < 300 ? 'ok' : (l.status_code === 429 ? 'warn' : 'err');
+        return `
+          <tr>
+            <td class="mono">${t}</td>
+            <td class="mono">${l.requested_model}</td>
+            <td class="mono">${l.routed_model || '-'}</td>
+            <td>${l.tier || '-'}</td>
+            <td class="mono">${l.transport || '-'}</td>
+            <td>${l.classifier || '-'}</td>
+            <td><span class="badge ${stCls}">${l.status_code}</span></td>
+            <td class="mono">${l.latency_ms}ms</td>
+            <td class="mono">${l.prompt_tokens}/${l.completion_tokens}</td>
+            <td class="mono">${l.attempts}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    async function updateConfig() {
+      await fetch('/admin/api/config', {
+        method: 'PATCH',
+        headers: headers(),
+        body: JSON.stringify({
+          enable_decision_classifier: document.getElementById('toggleDecision').checked,
+          enable_live_fallback: document.getElementById('toggleLive').checked,
+        })
+      });
+      await refreshAll();
+    }
+
+    async function addKey() {
+      const api_key = document.getElementById('newKeyVal').value.trim();
+      const label = document.getElementById('newKeyLabel').value.trim() || undefined;
+      if (!api_key) return;
+      const r = await fetch('/admin/api/keys', { method: 'POST', headers: headers(), body: JSON.stringify({ api_key, label }) });
+      if (!r.ok) alert('Failed: ' + await r.text());
+      document.getElementById('newKeyVal').value = '';
+      await refreshAll();
+    }
+
+    async function toggleKey(id, enabled) {
+      await fetch(`/admin/api/keys/${id}`, { method: 'PATCH', headers: headers(), body: JSON.stringify({ enabled }) });
+      await refreshAll();
+    }
+
+    async function delKey(id) {
+      if (!confirm('Delete key #' + id + '?')) return;
+      await fetch(`/admin/api/keys/${id}`, { method: 'DELETE', headers: headers() });
+      await refreshAll();
+    }
+
+    async function testKey(id) {
+      const r = await fetch(`/admin/api/keys/${id}/test`, { method: 'POST', headers: headers() });
+      alert(JSON.stringify(await r.json(), null, 2));
+    }
+
+    async function clearCooldowns() {
+      await fetch('/admin/api/cooldowns/clear', { method: 'POST', headers: headers() });
+      await refreshAll();
+    }
+
+    async function runChatTest() {
+      const ck = cKeyEl.value.trim();
+      localStorage.setItem('l2skd_client_key', ck);
+      const out = document.getElementById('testOutput');
+      out.textContent = 'Sending...';
+      const r = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ck },
+        body: JSON.stringify({
+          model: document.getElementById('testModel').value,
+          messages: [{ role: 'user', content: document.getElementById('testPrompt').value }],
+          stream: false
+        })
+      });
+      const meta = [
+        `HTTP ${r.status}`,
+        `Selected: ${r.headers.get('X-Router-Selected-Model')}`,
+        `Tier: ${r.headers.get('X-Router-Tier')}`,
+        `Transport: ${r.headers.get('X-Router-Transport')}`,
+        `Classifier: ${r.headers.get('X-Router-Classifier')}`,
+        `Attempts: ${r.headers.get('X-Router-Attempts')}`,
+      ].join(' | ');
+      out.textContent = meta + '\n\n' + JSON.stringify(await r.json(), null, 2);
+      if (tokEl.value.trim()) refreshAll();
+    }
+
+    if (tokEl.value.trim()) refreshAll();
+  </script>
+</body>
+</html>

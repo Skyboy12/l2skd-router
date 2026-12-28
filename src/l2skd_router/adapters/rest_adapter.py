@@ -1,0 +1,275 @@
+"""Async REST adapter calling Gemini OpenAI-compatible Chat Completions endpoint."""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+
+import httpx
+
+from ..config import GEMINI_OPENAI_BASE_URL, ModelSpec
+from .base import UpstreamCompletion, UpstreamError
+
+
+def _fold_system_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Folds system/developer messages into the first user message for Gemma models."""
+    system_parts: List[str] = []
+    other: List[Dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "")
+        if role in ("system", "developer"):
+            content = msg.get("content", "")
+            if isinstance(content, str) and content.strip():
+                system_parts.append(content.strip())
+            elif isinstance(content, list):
+                texts = [
+                    str(p.get("text", ""))
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text"
+                ]
+                if texts:
+                    system_parts.append("\n".join(texts))
+        else:
+            other.append(dict(msg))
+
+    if not system_parts:
+        return other
+
+    prefix = "System instructions:\n" + "\n\n".join(system_parts) + "\n\n"
+    for msg in other:
+        if msg.get("role") == "user":
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                msg["content"] = prefix + content
+            elif isinstance(content, list):
+                msg["content"] = [{"type": "text", "text": prefix}] + content
+            return other
+
+    return [{"role": "user", "content": prefix.strip()}] + other
+
+
+def prepare_rest_payload(
+    request_body: Dict[str, Any],
+    model_spec: ModelSpec,
+    *,
+    stream: bool,
+) -> Dict[str, Any]:
+    """Prepares a Gemini OpenAI-compatible chat/completions payload."""
+    payload: Dict[str, Any] = {
+        "model": model_spec.id,
+        "messages": [dict(m) for m in request_body.get("messages", [])],
+        "stream": stream,
+    }
+
+    # Copy safe common parameters
+    for key in ("temperature", "top_p", "stop", "seed", "n"):
+        if request_body.get(key) is not None:
+            payload[key] = request_body[key]
+
+    max_tok = request_body.get("max_completion_tokens") or request_body.get("max_tokens")
+    if max_tok is not None:
+        payload["max_tokens"] = max_tok
+
+    if model_spec.supports_tools:
+        if request_body.get("tools"):
+            payload["tools"] = request_body["tools"]
+        if request_body.get("tool_choice") is not None:
+            payload["tool_choice"] = request_body["tool_choice"]
+
+    if model_spec.supports_json_schema and request_body.get("response_format") is not None:
+        payload["response_format"] = request_body["response_format"]
+
+    if model_spec.supports_thinking and request_body.get("reasoning_effort"):
+        payload["reasoning_effort"] = request_body["reasoning_effort"]
+
+    if not model_spec.supports_system_role:
+        payload["messages"] = _fold_system_messages(payload["messages"])
+
+    return payload
+
+
+def _classify_http_error(status: int, body_text: str) -> UpstreamError:
+    msg = body_text[:600]
+    try:
+        parsed = json.loads(body_text)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                msg = str(err["message"])
+            elif isinstance(err, str):
+                msg = err
+        elif isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            err = parsed[0].get("error")
+            if isinstance(err, dict) and err.get("message"):
+                msg = str(err["message"])
+    except Exception:
+        pass
+
+    retryable = status in (404, 408, 409, 429, 500, 502, 503, 504) or (
+        status in (401, 403)
+    )
+    err_type = "rate_limit_error" if status == 429 else "upstream_error"
+    if status in (401, 403):
+        err_type = "authentication_error"
+    elif status == 400:
+        err_type = "invalid_request_error"
+        retryable = False
+    return UpstreamError(
+        msg or f"HTTP {status} from Gemini REST API",
+        status_code=status,
+        retryable=retryable,
+        raw_body=body_text[:1000],
+        error_type=err_type,
+    )
+
+
+class RestAdapter:
+    def __init__(self, timeout_seconds: float = 120.0) -> None:
+        self.timeout_seconds = timeout_seconds
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds, connect=15.0)
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def create_completion(
+        self,
+        *,
+        api_key: str,
+        model_spec: ModelSpec,
+        request_body: Dict[str, Any],
+        exposed_model: str,
+    ) -> UpstreamCompletion:
+        url = f"{GEMINI_OPENAI_BASE_URL}/chat/completions"
+        payload = prepare_rest_payload(request_body, model_spec, stream=False)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = await self._client.post(url, headers=headers, json=payload)
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                f"Network error contacting Gemini REST API: {exc}",
+                status_code=502,
+                retryable=True,
+                raw_body=str(exc),
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise _classify_http_error(resp.status_code, resp.text)
+
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise UpstreamError("Invalid JSON response from Gemini REST API", status_code=502)
+
+        data.setdefault("id", f"chatcmpl-{uuid.uuid4().hex[:24]}")
+        data.setdefault("object", "chat.completion")
+        data.setdefault("created", int(time.time()))
+        data["model"] = exposed_model
+
+        usage = data.get("usage") or {}
+        prompt_t = int(usage.get("prompt_tokens") or 0)
+        comp_t = int(usage.get("completion_tokens") or 0)
+        total_t = int(usage.get("total_tokens") or (prompt_t + comp_t))
+        return UpstreamCompletion(
+            payload=data,
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            total_tokens=total_t,
+            raw_model=model_spec.id,
+        )
+
+    async def open_stream(
+        self,
+        *,
+        api_key: str,
+        model_spec: ModelSpec,
+        request_body: Dict[str, Any],
+        exposed_model: str,
+    ) -> Tuple[str, AsyncIterator[str]]:
+        """Opens and primes an SSE stream. Raises UpstreamError before first yielded chunk."""
+        url = f"{GEMINI_OPENAI_BASE_URL}/chat/completions"
+        payload = prepare_rest_payload(request_body, model_spec, stream=True)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+
+        req = self._client.build_request("POST", url, headers=headers, json=payload)
+        try:
+            resp = await self._client.send(req, stream=True)
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                f"Network error opening Gemini REST stream: {exc}",
+                status_code=502,
+                retryable=True,
+                raw_body=str(exc),
+            ) from exc
+
+        if resp.status_code >= 400:
+            body_bytes = await resp.aread()
+            await resp.aclose()
+            raise _classify_http_error(resp.status_code, body_bytes.decode("utf-8", "replace"))
+
+        line_iter = resp.aiter_lines()
+
+        def _rewrite_sse(line: str) -> Optional[str]:
+            if not line:
+                return None
+            if line.startswith("data:"):
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    return "data: [DONE]\n\n"
+                try:
+                    chunk = json.loads(raw)
+                    if isinstance(chunk, dict):
+                        chunk["model"] = exposed_model
+                        return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                except Exception:
+                    return f"data: {raw}\n\n"
+            return None
+
+        # Prime stream until first valid SSE event
+        first_event: Optional[str] = None
+        try:
+            async for line in line_iter:
+                ev = _rewrite_sse(line)
+                if ev is not None:
+                    first_event = ev
+                    break
+        except httpx.HTTPError as exc:
+            await resp.aclose()
+            raise UpstreamError(
+                f"Error reading first SSE chunk: {exc}",
+                status_code=502,
+                retryable=True,
+                raw_body=str(exc),
+            ) from exc
+
+        if first_event is None:
+            await resp.aclose()
+            raise UpstreamError("Empty SSE stream from Gemini REST API", status_code=502)
+
+        async def _generator() -> AsyncIterator[str]:
+            saw_done = False
+            try:
+                if first_event == "data: [DONE]\n\n":
+                    saw_done = True
+                yield first_event
+                async for line in line_iter:
+                    ev = _rewrite_sse(line)
+                    if ev is not None:
+                        if ev == "data: [DONE]\n\n":
+                            saw_done = True
+                        yield ev
+                if not saw_done:
+                    yield "data: [DONE]\n\n"
+            finally:
+                await resp.aclose()
+
+        return first_event, _generator()

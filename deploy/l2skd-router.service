@@ -1,0 +1,21 @@
+[Unit]
+Description=L2SKD OpenAI-compatible Gemini Router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=l2skd
+Group=l2skd
+WorkingDirectory=/opt/l2skd-router
+EnvironmentFile=/opt/l2skd-router/.env
+Environment=PYTHONPATH=/opt/l2skd-router/src
+ExecStart=/opt/l2skd-router/.venv/bin/uvicorn l2skd_router.main:app --host ${HOST} --port ${PORT} --workers 1
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
