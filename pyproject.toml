@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "l2skd-router"
-version = "0.1.0"
+version = "0.2.0"
 description = "OpenAI-compatible Gemini Router with REST Pool, Smart Routing, and Live API WS Bridge"
 requires-python = ">=3.11"
 dependencies = [

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -129,7 +129,12 @@ class RestAdapter:
     def __init__(self, timeout_seconds: float = 120.0) -> None:
         self.timeout_seconds = timeout_seconds
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_seconds, connect=15.0)
+            timeout=httpx.Timeout(timeout_seconds, connect=15.0),
+            limits=httpx.Limits(
+                max_connections=100,
+                max_keepalive_connections=30,
+                keepalive_expiry=60.0,
+            ),
         )
 
     async def aclose(self) -> None:
@@ -190,6 +195,7 @@ class RestAdapter:
         model_spec: ModelSpec,
         request_body: Dict[str, Any],
         exposed_model: str,
+        on_complete: Optional[Callable[[int, int], None]] = None,
     ) -> Tuple[str, AsyncIterator[str]]:
         """Opens and primes an SSE stream. Raises UpstreamError before first yielded chunk."""
         url = f"{GEMINI_OPENAI_BASE_URL}/chat/completions"
@@ -217,8 +223,11 @@ class RestAdapter:
             raise _classify_http_error(resp.status_code, body_bytes.decode("utf-8", "replace"))
 
         line_iter = resp.aiter_lines()
+        usage_stats = {"prompt": 0, "completion": 0}
+        text_chars = 0
 
         def _rewrite_sse(line: str) -> Optional[str]:
+            nonlocal text_chars
             if not line:
                 return None
             if line.startswith("data:"):
@@ -229,6 +238,18 @@ class RestAdapter:
                     chunk = json.loads(raw)
                     if isinstance(chunk, dict):
                         chunk["model"] = exposed_model
+                        usage = chunk.get("usage")
+                        if isinstance(usage, dict):
+                            pt = int(usage.get("prompt_tokens") or 0)
+                            ct = int(usage.get("completion_tokens") or 0)
+                            if pt > 0:
+                                usage_stats["prompt"] = pt
+                            if ct > 0:
+                                usage_stats["completion"] = ct
+                        for ch in chunk.get("choices") or []:
+                            delta = ch.get("delta") if isinstance(ch, dict) else None
+                            if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                                text_chars += len(delta["content"])
                         return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                 except Exception:
                     return f"data: {raw}\n\n"
@@ -271,5 +292,13 @@ class RestAdapter:
                     yield "data: [DONE]\n\n"
             finally:
                 await resp.aclose()
+                if on_complete is not None:
+                    comp_tokens = usage_stats["completion"]
+                    if comp_tokens <= 0 and text_chars > 0:
+                        comp_tokens = max(1, text_chars // 4)
+                    try:
+                        on_complete(usage_stats["prompt"], comp_tokens)
+                    except Exception:
+                        pass
 
         return first_event, _generator()

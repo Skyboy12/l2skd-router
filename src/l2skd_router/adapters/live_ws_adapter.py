@@ -306,10 +306,16 @@ class LiveWsAdapter:
         model_spec: ModelSpec,
         request_body: Dict[str, Any],
         exposed_model: str,
+        on_complete: Optional[Callable[[int, int], None]] = None,
     ) -> Tuple[str, AsyncIterator[str]]:
         """Primes the Live WS stream and yields OpenAI SSE chunks."""
         chunk_id = f"chatcmpl-live-{uuid.uuid4().hex[:20]}"
         created = int(time.time())
+        include_usage = bool((request_body.get("stream_options") or {}).get("include_usage"))
+        est_in = max(
+            1,
+            sum(len(str(m.get("content", ""))) for m in request_body.get("messages", [])) // 4,
+        )
         delta_gen = self.collect_text_deltas(
             api_key=api_key,
             model_spec=model_spec,
@@ -335,26 +341,50 @@ class LiveWsAdapter:
             ) from exc
 
         async def _sse_gen() -> AsyncIterator[str]:
-            yield _format_sse_chunk(
-                chunk_id=chunk_id,
-                created=created,
-                model=exposed_model,
-                role="assistant",
-                content=first_delta,
-            )
-            async for delta in delta_gen:
+            total_chars = len(first_delta)
+            try:
                 yield _format_sse_chunk(
                     chunk_id=chunk_id,
                     created=created,
                     model=exposed_model,
-                    content=delta,
+                    role="assistant",
+                    content=first_delta,
                 )
-            yield _format_sse_chunk(
-                chunk_id=chunk_id,
-                created=created,
-                model=exposed_model,
-                finish_reason="stop",
-            )
-            yield "data: [DONE]\n\n"
+                async for delta in delta_gen:
+                    total_chars += len(delta)
+                    yield _format_sse_chunk(
+                        chunk_id=chunk_id,
+                        created=created,
+                        model=exposed_model,
+                        content=delta,
+                    )
+                yield _format_sse_chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=exposed_model,
+                    finish_reason="stop",
+                )
+                if include_usage:
+                    est_out = max(1, total_chars // 4)
+                    usage_chunk = {
+                        "id": chunk_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": exposed_model,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": est_in,
+                            "completion_tokens": est_out,
+                            "total_tokens": est_in + est_out,
+                        },
+                    }
+                    yield f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                if on_complete is not None:
+                    try:
+                        on_complete(est_in, max(1, total_chars // 4))
+                    except Exception:
+                        pass
 
         return first_delta, _sse_gen()

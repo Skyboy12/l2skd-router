@@ -463,11 +463,18 @@ class Settings(BaseSettings):
     db_path: str = Field(default="./data/router.db", alias="DB_PATH")
 
     router_api_keys_raw: str = Field(default="", alias="ROUTER_API_KEYS")
+    admin_username: str = Field(default="admin", alias="ADMIN_USERNAME")
     admin_token: str = Field(default="", alias="ADMIN_TOKEN")
+    session_ttl_hours: int = Field(default=24, alias="SESSION_TTL_HOURS")
+    login_rate_limit_max: int = Field(default=10, alias="LOGIN_RATE_LIMIT_MAX")
+    login_rate_limit_window_s: int = Field(default=900, alias="LOGIN_RATE_LIMIT_WINDOW_S")
 
     gemini_api_keys_raw: str = Field(default="", alias="GEMINI_API_KEYS")
     gemini_api_key_single: str = Field(default="", alias="GEMINI_API_KEY")
 
+    lb_strategy: str = Field(default="round_robin", alias="LB_STRATEGY")
+    enable_model_round_robin: bool = Field(default=True, alias="ENABLE_MODEL_ROUND_ROBIN")
+    prefer_live_for_plain_text: bool = Field(default=True, alias="PREFER_LIVE_FOR_PLAIN_TEXT")
     enable_decision_classifier: bool = Field(default=True, alias="ENABLE_DECISION_CLASSIFIER")
     enable_live_fallback: bool = Field(default=True, alias="ENABLE_LIVE_FALLBACK")
     live_ws_timeout_seconds: float = Field(default=90.0, alias="LIVE_WS_TIMEOUT_SECONDS")

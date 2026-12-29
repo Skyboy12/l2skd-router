@@ -1,12 +1,13 @@
-"""SQLite persistence layer for keys, quota windows, cooldowns, logs, and settings."""
+"""SQLite persistence layer for keys, quota windows, cooldowns, logs, sessions, and client keys."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -49,6 +50,9 @@ class KeyRecord:
     last_error: Optional[str]
     total_requests: int
     total_errors: int
+    weight: int = 1
+    avg_latency_ms: float = 0.0
+    consecutive_errors: int = 0
 
     def public_dict(self) -> Dict[str, Any]:
         return {
@@ -60,6 +64,36 @@ class KeyRecord:
             "last_error": self.last_error,
             "total_requests": self.total_requests,
             "total_errors": self.total_errors,
+            "weight": self.weight,
+            "avg_latency_ms": round(self.avg_latency_ms, 1),
+            "consecutive_errors": self.consecutive_errors,
+        }
+
+
+@dataclass
+class ClientKeyRecord:
+    id: int
+    name: str
+    key_prefix: str
+    key_hash: str
+    enabled: bool
+    rpm_limit: int
+    allowed_models: List[str] = field(default_factory=list)
+    created_at: float = 0.0
+    last_used_at: Optional[float] = None
+    total_requests: int = 0
+
+    def public_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "key_prefix": self.key_prefix,
+            "enabled": self.enabled,
+            "rpm_limit": self.rpm_limit,
+            "allowed_models": self.allowed_models,
+            "created_at": self.created_at,
+            "last_used_at": self.last_used_at,
+            "total_requests": self.total_requests,
         }
 
 
@@ -79,6 +113,10 @@ class RouterDB:
         with self._lock:
             self._conn.close()
 
+    def _table_columns(self, table: str) -> set[str]:
+        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(r["name"]) for r in rows}
+
     def _init_schema(self) -> None:
         with self._lock:
             cur = self._conn.cursor()
@@ -95,7 +133,10 @@ class RouterDB:
                     created_at REAL NOT NULL,
                     last_error TEXT,
                     total_requests INTEGER NOT NULL DEFAULT 0,
-                    total_errors INTEGER NOT NULL DEFAULT 0
+                    total_errors INTEGER NOT NULL DEFAULT 0,
+                    weight INTEGER NOT NULL DEFAULT 1,
+                    avg_latency_ms REAL NOT NULL DEFAULT 0,
+                    consecutive_errors INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
@@ -148,6 +189,7 @@ class RouterDB:
                     transport TEXT,
                     classifier TEXT,
                     key_label TEXT,
+                    client_key_name TEXT,
                     status_code INTEGER NOT NULL,
                     latency_ms INTEGER NOT NULL,
                     prompt_tokens INTEGER NOT NULL DEFAULT 0,
@@ -165,7 +207,75 @@ class RouterDB:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS client_keys (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    key_prefix TEXT NOT NULL,
+                    key_hash TEXT UNIQUE NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    rpm_limit INTEGER NOT NULL DEFAULT 0,
+                    allowed_models TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    last_used_at REAL,
+                    total_requests INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS admin_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    ip TEXT,
+                    user_agent TEXT
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT,
+                    ip TEXT,
+                    detail TEXT
+                );
+                """
+            )
             self._conn.commit()
+            self._migrate_existing_tables()
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs(ts DESC);"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);"
+            )
+            self._conn.commit()
+
+    def _migrate_existing_tables(self) -> None:
+        api_cols = self._table_columns("api_keys")
+        if "weight" not in api_cols:
+            self._conn.execute("ALTER TABLE api_keys ADD COLUMN weight INTEGER NOT NULL DEFAULT 1;")
+        if "avg_latency_ms" not in api_cols:
+            self._conn.execute(
+                "ALTER TABLE api_keys ADD COLUMN avg_latency_ms REAL NOT NULL DEFAULT 0;"
+            )
+        if "consecutive_errors" not in api_cols:
+            self._conn.execute(
+                "ALTER TABLE api_keys ADD COLUMN consecutive_errors INTEGER NOT NULL DEFAULT 0;"
+            )
+
+        log_cols = self._table_columns("request_logs")
+        if "client_key_name" not in log_cols:
+            self._conn.execute("ALTER TABLE request_logs ADD COLUMN client_key_name TEXT;")
+        self._conn.commit()
 
     # --- API Keys ---
 
@@ -193,10 +303,11 @@ class RouterDB:
             self._conn.commit()
         return added
 
-    def add_key(self, api_key: str, label: Optional[str] = None) -> KeyRecord:
+    def add_key(self, api_key: str, label: Optional[str] = None, weight: int = 1) -> KeyRecord:
         clean = api_key.strip()
         fp = key_fingerprint(clean)
         now = time.time()
+        safe_weight = max(1, min(100, int(weight)))
         with self._lock:
             existing = self._conn.execute(
                 "SELECT * FROM api_keys WHERE fingerprint = ?", (fp,)
@@ -206,16 +317,43 @@ class RouterDB:
             lbl = (label or f"key-{fp[:6]}").strip()
             cur = self._conn.execute(
                 """
-                INSERT INTO api_keys (fingerprint, label, api_key, enabled, created_at)
-                VALUES (?, ?, ?, 1, ?)
+                INSERT INTO api_keys (fingerprint, label, api_key, enabled, created_at, weight)
+                VALUES (?, ?, ?, 1, ?, ?)
                 """,
-                (fp, lbl, clean, now),
+                (fp, lbl, clean, now, safe_weight),
             )
             self._conn.commit()
             row = self._conn.execute(
                 "SELECT * FROM api_keys WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
             return self._row_to_key(row)
+
+    def bulk_add_keys(self, raw_text: str, default_weight: int = 1) -> Dict[str, Any]:
+        """Parses lines of `label=key`, `label:key`, or bare `key`."""
+        added: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, str]] = []
+        for raw_line in (raw_text or "").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            label: Optional[str] = None
+            key_val = line
+            for sep in ("=", ":", ","):
+                if sep in line:
+                    left, right = line.split(sep, 1)
+                    if len(right.strip()) >= 10:
+                        label = left.strip() or None
+                        key_val = right.strip()
+                        break
+            if len(key_val) < 10:
+                skipped.append({"line": line[:24], "reason": "too_short"})
+                continue
+            try:
+                rec = self.add_key(key_val, label=label, weight=default_weight)
+                added.append(rec.public_dict())
+            except ValueError:
+                skipped.append({"line": mask_key(key_val), "reason": "duplicate"})
+        return {"added": added, "skipped": skipped}
 
     def list_keys(self, enabled_only: bool = False) -> List[KeyRecord]:
         with self._lock:
@@ -233,7 +371,11 @@ class RouterDB:
             return self._row_to_key(row) if row else None
 
     def update_key(
-        self, key_id: int, label: Optional[str] = None, enabled: Optional[bool] = None
+        self,
+        key_id: int,
+        label: Optional[str] = None,
+        enabled: Optional[bool] = None,
+        weight: Optional[int] = None,
     ) -> Optional[KeyRecord]:
         with self._lock:
             existing = self.get_key(key_id)
@@ -241,9 +383,12 @@ class RouterDB:
                 return None
             new_label = label.strip() if label is not None else existing.label
             new_enabled = 1 if (enabled if enabled is not None else existing.enabled) else 0
+            new_weight = (
+                max(1, min(100, int(weight))) if weight is not None else existing.weight
+            )
             self._conn.execute(
-                "UPDATE api_keys SET label = ?, enabled = ? WHERE id = ?",
-                (new_label, new_enabled, key_id),
+                "UPDATE api_keys SET label = ?, enabled = ?, weight = ? WHERE id = ?",
+                (new_label, new_enabled, new_weight, key_id),
             )
             self._conn.commit()
             return self.get_key(key_id)
@@ -265,6 +410,7 @@ class RouterDB:
                     UPDATE api_keys
                     SET total_requests = total_requests + 1,
                         total_errors = total_errors + 1,
+                        consecutive_errors = consecutive_errors + 1,
                         last_error = ?
                     WHERE id = ?
                     """,
@@ -275,6 +421,7 @@ class RouterDB:
                     """
                     UPDATE api_keys
                     SET total_requests = total_requests + 1,
+                        consecutive_errors = 0,
                         last_error = NULL
                     WHERE id = ?
                     """,
@@ -282,8 +429,25 @@ class RouterDB:
                 )
             self._conn.commit()
 
+    def record_key_latency(self, key_id: int, latency_ms: float, alpha: float = 0.25) -> None:
+        sample = max(0.0, float(latency_ms))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT avg_latency_ms FROM api_keys WHERE id = ?", (key_id,)
+            ).fetchone()
+            if not row:
+                return
+            prev = float(row["avg_latency_ms"] or 0.0)
+            updated = sample if prev <= 0.0 else (prev * (1.0 - alpha) + sample * alpha)
+            self._conn.execute(
+                "UPDATE api_keys SET avg_latency_ms = ?, consecutive_errors = 0 WHERE id = ?",
+                (updated, key_id),
+            )
+            self._conn.commit()
+
     @staticmethod
     def _row_to_key(row: sqlite3.Row) -> KeyRecord:
+        keys = set(row.keys())
         return KeyRecord(
             id=int(row["id"]),
             label=str(row["label"]),
@@ -293,6 +457,17 @@ class RouterDB:
             last_error=row["last_error"],
             total_requests=int(row["total_requests"]),
             total_errors=int(row["total_errors"]),
+            weight=int(row["weight"]) if "weight" in keys and row["weight"] is not None else 1,
+            avg_latency_ms=(
+                float(row["avg_latency_ms"])
+                if "avg_latency_ms" in keys and row["avg_latency_ms"] is not None
+                else 0.0
+            ),
+            consecutive_errors=(
+                int(row["consecutive_errors"])
+                if "consecutive_errors" in keys and row["consecutive_errors"] is not None
+                else 0
+            ),
         )
 
     # --- Quota Windows & Daily Usage ---
@@ -416,7 +591,7 @@ class RouterDB:
                 self._conn.execute("DELETE FROM cooldowns")
             self._conn.commit()
 
-    # --- Request Logs ---
+    # --- Request Logs & Metrics ---
 
     def log_request(
         self,
@@ -434,19 +609,21 @@ class RouterDB:
         completion_tokens: int = 0,
         attempts: int = 1,
         error: Optional[str] = None,
-    ) -> None:
-        ts = time.time()
+        client_key_name: Optional[str] = None,
+        ts: Optional[float] = None,
+    ) -> int:
+        event_ts = ts if ts is not None else time.time()
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 INSERT INTO request_logs (
                     ts, endpoint, requested_model, routed_model, tier, transport,
-                    classifier, key_label, status_code, latency_ms,
+                    classifier, key_label, client_key_name, status_code, latency_ms,
                     prompt_tokens, completion_tokens, attempts, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    ts,
+                    event_ts,
                     endpoint,
                     requested_model,
                     routed_model,
@@ -454,6 +631,7 @@ class RouterDB:
                     transport,
                     classifier,
                     key_label,
+                    client_key_name,
                     int(status_code),
                     int(latency_ms),
                     int(prompt_tokens),
@@ -462,22 +640,188 @@ class RouterDB:
                     (error or None)[:500] if error else None,
                 ),
             )
-            # Keep last 2000 rows
+            log_id = int(cur.lastrowid or 0)
+            # Keep last 5000 rows
             self._conn.execute(
                 """
                 DELETE FROM request_logs
-                WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 2000)
+                WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 5000)
                 """
             )
             self._conn.commit()
+            return log_id
 
-    def list_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
-        safe_limit = max(1, min(500, int(limit)))
+    def update_request_log_tokens(
+        self,
+        log_id: int,
+        *,
+        prompt_tokens: Optional[int] = None,
+        completion_tokens: Optional[int] = None,
+        latency_ms: Optional[int] = None,
+    ) -> None:
+        if not log_id:
+            return
+        sets: List[str] = []
+        params: List[Any] = []
+        if prompt_tokens is not None and prompt_tokens >= 0:
+            sets.append("prompt_tokens = ?")
+            params.append(int(prompt_tokens))
+        if completion_tokens is not None and completion_tokens >= 0:
+            sets.append("completion_tokens = ?")
+            params.append(int(completion_tokens))
+        if latency_ms is not None and latency_ms >= 0:
+            sets.append("latency_ms = ?")
+            params.append(int(latency_ms))
+        if not sets:
+            return
+        params.append(int(log_id))
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE request_logs SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
+            self._conn.commit()
+
+    def list_logs(
+        self,
+        limit: int = 100,
+        *,
+        tier: Optional[str] = None,
+        model: Optional[str] = None,
+        key_label: Optional[str] = None,
+        client_key_name: Optional[str] = None,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(1000, int(limit)))
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tier:
+            clauses.append("tier = ?")
+            params.append(tier)
+        if model:
+            clauses.append("(routed_model = ? OR requested_model = ?)")
+            params.extend([model, model])
+        if key_label:
+            clauses.append("key_label = ?")
+            params.append(key_label)
+        if client_key_name:
+            clauses.append("client_key_name = ?")
+            params.append(client_key_name)
+        if status == "ok":
+            clauses.append("status_code < 400")
+        elif status == "error":
+            clauses.append("status_code >= 400")
+        elif status and status.isdigit():
+            clauses.append("status_code = ?")
+            params.append(int(status))
+        if search:
+            like = f"%{search}%"
+            clauses.append(
+                "(requested_model LIKE ? OR routed_model LIKE ? OR key_label LIKE ? OR error LIKE ? OR client_key_name LIKE ?)"
+            )
+            params.extend([like, like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM request_logs ORDER BY id DESC LIMIT ?", (safe_limit,)
+                f"SELECT * FROM request_logs {where_sql} ORDER BY id DESC LIMIT ?",
+                tuple(params),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_metrics_24h(self, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        ts = now_ts if now_ts is not None else time.time()
+        cutoff = ts - 86400.0
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT ts, routed_model, tier, transport, key_label, status_code,
+                       latency_ms, prompt_tokens, completion_tokens
+                FROM request_logs
+                WHERE ts >= ?
+                ORDER BY ts ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        total = len(rows)
+        ok_count = 0
+        err_count = 0
+        prompt_sum = 0
+        comp_sum = 0
+        latencies: List[int] = []
+        by_model: Dict[str, int] = {}
+        by_key: Dict[str, int] = {}
+        by_tier: Dict[str, int] = {}
+        by_transport: Dict[str, int] = {}
+
+        # 24 hourly buckets ending at current hour
+        current_hour_start = int(ts // 3600) * 3600
+        buckets: List[Dict[str, Any]] = []
+        bucket_map: Dict[int, Dict[str, Any]] = {}
+        for i in range(23, -1, -1):
+            b_ts = current_hour_start - i * 3600
+            b = {"hour_ts": b_ts, "requests": 0, "errors": 0, "tokens": 0}
+            buckets.append(b)
+            bucket_map[b_ts] = b
+
+        for r in rows:
+            sc = int(r["status_code"])
+            if sc < 400:
+                ok_count += 1
+            else:
+                err_count += 1
+            pt = int(r["prompt_tokens"] or 0)
+            ct = int(r["completion_tokens"] or 0)
+            prompt_sum += pt
+            comp_sum += ct
+            lat = int(r["latency_ms"] or 0)
+            if lat > 0:
+                latencies.append(lat)
+            rm = str(r["routed_model"] or "none")
+            by_model[rm] = by_model.get(rm, 0) + 1
+            kl = str(r["key_label"] or "none")
+            by_key[kl] = by_key.get(kl, 0) + 1
+            tr = str(r["tier"] or "none")
+            by_tier[tr] = by_tier.get(tr, 0) + 1
+            tp = str(r["transport"] or "none")
+            by_transport[tp] = by_transport.get(tp, 0) + 1
+
+            bh = int(float(r["ts"]) // 3600) * 3600
+            if bh in bucket_map:
+                bucket_map[bh]["requests"] += 1
+                if sc >= 400:
+                    bucket_map[bh]["errors"] += 1
+                bucket_map[bh]["tokens"] += pt + ct
+
+        latencies.sort()
+
+        def _pct(p: float) -> int:
+            if not latencies:
+                return 0
+            idx = min(len(latencies) - 1, int(round((len(latencies) - 1) * p)))
+            return latencies[idx]
+
+        return {
+            "window_hours": 24,
+            "total_requests": total,
+            "ok_requests": ok_count,
+            "error_requests": err_count,
+            "error_rate": round((err_count / total) * 100.0, 2) if total else 0.0,
+            "prompt_tokens": prompt_sum,
+            "completion_tokens": comp_sum,
+            "total_tokens": prompt_sum + comp_sum,
+            "latency_p50_ms": _pct(0.50),
+            "latency_p95_ms": _pct(0.95),
+            "latency_avg_ms": int(sum(latencies) / len(latencies)) if latencies else 0,
+            "by_model": by_model,
+            "by_key": by_key,
+            "by_tier": by_tier,
+            "by_transport": by_transport,
+            "hourly": buckets,
+        }
 
     # --- Runtime Settings ---
 
@@ -503,3 +847,264 @@ class RouterDB:
         with self._lock:
             rows = self._conn.execute("SELECT key, value FROM runtime_settings").fetchall()
             return {str(r["key"]): str(r["value"]) for r in rows}
+
+    # --- Client API Keys ---
+
+    def create_client_key(
+        self,
+        *,
+        name: str,
+        key_prefix: str,
+        key_hash: str,
+        rpm_limit: int = 0,
+        allowed_models: Optional[List[str]] = None,
+    ) -> ClientKeyRecord:
+        now = time.time()
+        models_json = json.dumps([m.strip() for m in (allowed_models or []) if m.strip()])
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO client_keys (
+                    name, key_prefix, key_hash, enabled, rpm_limit, allowed_models, created_at
+                ) VALUES (?, ?, ?, 1, ?, ?, ?)
+                """,
+                (name.strip(), key_prefix, key_hash, max(0, int(rpm_limit)), models_json, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM client_keys WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return self._row_to_client_key(row)
+
+    def get_client_key_by_hash(self, key_hash: str) -> Optional[ClientKeyRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM client_keys WHERE key_hash = ?", (key_hash,)
+            ).fetchone()
+            return self._row_to_client_key(row) if row else None
+
+    def get_client_key(self, client_key_id: int) -> Optional[ClientKeyRecord]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM client_keys WHERE id = ?", (client_key_id,)
+            ).fetchone()
+            return self._row_to_client_key(row) if row else None
+
+    def list_client_keys(self) -> List[ClientKeyRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM client_keys ORDER BY id ASC").fetchall()
+            return [self._row_to_client_key(r) for r in rows]
+
+    def update_client_key(
+        self,
+        client_key_id: int,
+        *,
+        name: Optional[str] = None,
+        enabled: Optional[bool] = None,
+        rpm_limit: Optional[int] = None,
+        allowed_models: Optional[List[str]] = None,
+    ) -> Optional[ClientKeyRecord]:
+        with self._lock:
+            existing = self.get_client_key(client_key_id)
+            if not existing:
+                return None
+            new_name = name.strip() if name is not None else existing.name
+            new_enabled = 1 if (enabled if enabled is not None else existing.enabled) else 0
+            new_rpm = max(0, int(rpm_limit)) if rpm_limit is not None else existing.rpm_limit
+            new_models = (
+                [m.strip() for m in allowed_models if m.strip()]
+                if allowed_models is not None
+                else existing.allowed_models
+            )
+            self._conn.execute(
+                """
+                UPDATE client_keys
+                SET name = ?, enabled = ?, rpm_limit = ?, allowed_models = ?
+                WHERE id = ?
+                """,
+                (new_name, new_enabled, new_rpm, json.dumps(new_models), client_key_id),
+            )
+            self._conn.commit()
+            return self.get_client_key(client_key_id)
+
+    def delete_client_key(self, client_key_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM client_keys WHERE id = ?", (client_key_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def touch_client_key_usage(self, client_key_id: int) -> None:
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE client_keys
+                SET last_used_at = ?, total_requests = total_requests + 1
+                WHERE id = ?
+                """,
+                (now, client_key_id),
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def _row_to_client_key(row: sqlite3.Row) -> ClientKeyRecord:
+        try:
+            models = json.loads(row["allowed_models"] or "[]")
+            if not isinstance(models, list):
+                models = []
+        except Exception:
+            models = []
+        return ClientKeyRecord(
+            id=int(row["id"]),
+            name=str(row["name"]),
+            key_prefix=str(row["key_prefix"]),
+            key_hash=str(row["key_hash"]),
+            enabled=bool(row["enabled"]),
+            rpm_limit=int(row["rpm_limit"] or 0),
+            allowed_models=[str(m) for m in models],
+            created_at=float(row["created_at"]),
+            last_used_at=float(row["last_used_at"]) if row["last_used_at"] is not None else None,
+            total_requests=int(row["total_requests"] or 0),
+        )
+
+    # --- Admin Sessions ---
+
+    def create_session(
+        self,
+        *,
+        token_hash: str,
+        username: str,
+        ttl_seconds: int,
+        ip: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        expires = now + max(60, int(ttl_seconds))
+        with self._lock:
+            self._conn.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (now,))
+            self._conn.execute(
+                """
+                INSERT INTO admin_sessions (
+                    token_hash, username, created_at, expires_at, last_seen_at, ip, user_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    token_hash,
+                    username,
+                    now,
+                    expires,
+                    now,
+                    (ip or "")[:64] or None,
+                    (user_agent or "")[:200] or None,
+                ),
+            )
+            self._conn.commit()
+        return {
+            "username": username,
+            "created_at": now,
+            "expires_at": expires,
+            "ip": ip,
+            "user_agent": user_agent,
+        }
+
+    def get_session(self, token_hash: str, touch: bool = True) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM admin_sessions WHERE token_hash = ?", (token_hash,)
+            ).fetchone()
+            if not row:
+                return None
+            if float(row["expires_at"]) <= now:
+                self._conn.execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,))
+                self._conn.commit()
+                return None
+            if touch and (now - float(row["last_seen_at"])) > 30.0:
+                self._conn.execute(
+                    "UPDATE admin_sessions SET last_seen_at = ? WHERE token_hash = ?",
+                    (now, token_hash),
+                )
+                self._conn.commit()
+            return dict(row)
+
+    def delete_session(self, token_hash: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_all_sessions(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM admin_sessions")
+            self._conn.commit()
+            return cur.rowcount
+
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            self._conn.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (now,))
+            rows = self._conn.execute(
+                """
+                SELECT token_hash, username, created_at, expires_at, last_seen_at, ip, user_agent
+                FROM admin_sessions
+                ORDER BY last_seen_at DESC
+                """
+            ).fetchall()
+            self._conn.commit()
+        return [
+            {
+                "id": str(r["token_hash"])[:12],
+                "username": str(r["username"]),
+                "created_at": float(r["created_at"]),
+                "expires_at": float(r["expires_at"]),
+                "last_seen_at": float(r["last_seen_at"]),
+                "ip": r["ip"],
+                "user_agent": r["user_agent"],
+            }
+            for r in rows
+        ]
+
+    # --- Audit Logs ---
+
+    def log_audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target: Optional[str] = None,
+        ip: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO audit_logs (ts, actor, action, target, ip, detail)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    actor[:64],
+                    action[:64],
+                    (target or None)[:120] if target else None,
+                    (ip or None)[:64] if ip else None,
+                    (detail or None)[:400] if detail else None,
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM audit_logs
+                WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1000)
+                """
+            )
+            self._conn.commit()
+
+    def list_audit_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(500, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (safe_limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]

@@ -1,325 +1,480 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>L2SKD Gemini Router — Admin Dashboard</title>
-  <style>
-    :root {
-      --bg: #0b0f17;
-      --panel: #121826;
-      --panel-2: #182032;
-      --border: #253047;
-      --text: #e5ecf6;
-      --muted: #8ea0bd;
-      --accent: #38bdf8;
-      --green: #34d399;
-      --amber: #fbbf24;
-      --red: #f87171;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg); color: var(--text); line-height: 1.45;
-    }
-    header {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel);
-      position: sticky; top: 0; z-index: 10;
-    }
-    h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
-    .sub { color: var(--muted); font-size: 12px; }
-    main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 18px; }
-    .card {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
-    }
-    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
-    .stat-label { font-size: 12px; color: var(--muted); }
-    .stat-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
-    input, select, textarea, button {
-      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 6px; padding: 8px 10px; font-size: 13px;
-    }
-    button { cursor: pointer; background: #1e3a5f; border-color: #2b548a; font-weight: 600; }
-    button:hover { background: #264b7a; }
-    button.danger { background: #4c1d24; border-color: #7f2936; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; }
-    .badge {
-      display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px;
-      border: 1px solid var(--border); background: var(--panel-2);
-    }
-    .badge.ok { color: var(--green); border-color: rgba(52,211,153,0.4); }
-    .badge.warn { color: var(--amber); border-color: rgba(251,191,36,0.4); }
-    .badge.err { color: var(--red); border-color: rgba(248,113,113,0.4); }
-    .bar { height: 6px; background: #1f2937; border-radius: 4px; overflow: hidden; min-width: 90px; }
-    .bar > div { height: 100%; background: var(--accent); }
-    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
-    pre {
-      background: #080c12; border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px; overflow: auto; max-height: 260px; font-size: 12px; margin: 10px 0 0;
-    }
-  </style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>L2SKD Router Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <header>
-    <div>
-      <h1>L2SKD OpenAI-Compatible Gemini Router</h1>
-      <div class="sub">REST Pool · Smart Routing (Decisions API) · Live API WS Bridge (Unlimited RPD)</div>
-    </div>
-    <div class="row">
-      <input id="adminToken" type="password" placeholder="Admin Token" style="width:180px" />
-      <button onclick="saveTokenAndLoad()">Unlock / Refresh</button>
-    </div>
-  </header>
-
-  <main>
-    <div class="grid-4" id="summaryCards">
-      <div class="card"><div class="stat-label">Active Gemini Keys</div><div class="stat-val" id="statKeys">-</div></div>
-      <div class="card"><div class="stat-label">Active Cooldowns</div><div class="stat-val" id="statCooldowns">-</div></div>
-      <div class="card"><div class="stat-label">Decisions Classifier</div><div class="stat-val" id="statDecision">-</div></div>
-      <div class="card"><div class="stat-label">Live WS Fallback</div><div class="stat-val" id="statLive">-</div></div>
-    </div>
-
-    <div class="card">
-      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-        <strong>Runtime Controls &amp; Key Pool</strong>
-        <div class="row">
-          <label><input type="checkbox" id="toggleDecision" onchange="updateConfig()" /> Smart Decisions API</label>
-          <label><input type="checkbox" id="toggleLive" onchange="updateConfig()" /> Live WS Fallback</label>
-          <button onclick="clearCooldowns()">Clear Cooldowns</button>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">L2</div>
+        <div>
+          <div class="brand-title">L2SKD Router</div>
+          <div class="brand-sub" id="sidebar-version">v0.2.0</div>
         </div>
       </div>
-      <div class="row" style="margin-bottom:12px;">
-        <input id="newKeyLabel" placeholder="Label (e.g. project-2)" style="width:160px" />
-        <input id="newKeyVal" type="password" placeholder="AIza... Gemini API key" style="flex:1; min-width:260px" />
-        <button onclick="addKey()">Add Key</button>
+
+      <nav class="nav-list" aria-label="Main navigation">
+        <button class="nav-btn active" data-tab="overview">Overview</button>
+        <button class="nav-btn" data-tab="routing">Routing &amp; LB</button>
+        <button class="nav-btn" data-tab="keys">Gemini Keys</button>
+        <button class="nav-btn" data-tab="quotas">Quota Meters</button>
+        <button class="nav-btn" data-tab="client-keys">Client Keys</button>
+        <button class="nav-btn" data-tab="logs">Request Logs</button>
+        <button class="nav-btn" data-tab="playground">Playground</button>
+        <button class="nav-btn" data-tab="security">Security &amp; Audit</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-chip" id="user-display">Signed in: admin</div>
+        <button class="btn btn-sm" id="logout-btn">Sign Out</button>
       </div>
-      <div style="overflow:auto;">
-        <table>
-          <thead><tr><th>ID</th><th>Label</th><th>Key</th><th>Status</th><th>Reqs / Errs</th><th>Last Error</th><th>Actions</th></tr></thead>
-          <tbody id="keysBody"></tbody>
-        </table>
-      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div>
+          <div class="topbar-title" id="page-title">Overview</div>
+        </div>
+        <div class="topbar-actions">
+          <span class="badge badge-info" id="badge-strategy">round_robin</span>
+          <span class="badge badge-ok" id="badge-keys">0 / 0 keys</span>
+          <span class="badge badge-muted" id="badge-reset">PT Reset: --</span>
+          <label class="checkbox-row" style="margin:0;">
+            <input type="checkbox" id="auto-refresh" checked />
+            <span>Auto 10s</span>
+          </label>
+          <button class="btn btn-sm" id="refresh-btn">Refresh</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- OVERVIEW -->
+        <section class="tab-panel" id="tab-overview">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Active Gemini Keys</div>
+              <div class="kpi-value" id="kpi-keys">0 / 0</div>
+              <div class="kpi-sub" id="kpi-cooldowns">0 cooldowns</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Requests (24h)</div>
+              <div class="kpi-value" id="kpi-reqs">0</div>
+              <div class="kpi-sub" id="kpi-err-rate">0% error rate</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Latency p50 / p95</div>
+              <div class="kpi-value" id="kpi-latency">--</div>
+              <div class="kpi-sub" id="kpi-latency-avg">Avg -- ms</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Tokens (24h)</div>
+              <div class="kpi-value" id="kpi-tokens">0</div>
+              <div class="kpi-sub" id="kpi-tokens-split">in 0 / out 0</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">24h Request Traffic</div>
+                <div class="card-sub">Hourly volume (cyan = ok, red = errors)</div>
+              </div>
+              <button class="btn btn-sm" id="clear-cooldowns-btn">Clear Cooldowns</button>
+            </div>
+            <div class="chart-box" id="hourly-chart"></div>
+          </div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Distribution by Gemini Key</div>
+              </div>
+              <div class="bar-list" id="dist-keys"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Distribution by Model</div>
+              </div>
+              <div class="bar-list" id="dist-models"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ROUTING & LB -->
+        <section class="tab-panel hidden" id="tab-routing">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Load Balancing Strategy</div>
+                <div class="card-sub">Controls how requests are distributed across healthy Gemini API keys within each tier.</div>
+              </div>
+            </div>
+            <div class="strategy-grid" id="strategy-grid">
+              <button class="strategy-option" data-strategy="round_robin">
+                <div class="strategy-name">Round Robin (Default)</div>
+                <div class="strategy-desc">Evenly rotates across every enabled healthy key per tier.</div>
+              </button>
+              <button class="strategy-option" data-strategy="weighted_round_robin">
+                <div class="strategy-name">Weighted Round Robin</div>
+                <div class="strategy-desc">Nginx smooth weighted rotation honoring each key's weight (1–100).</div>
+              </button>
+              <button class="strategy-option" data-strategy="least_loaded">
+                <div class="strategy-name">Least Loaded</div>
+                <div class="strategy-desc">Prefers lowest RPM/TPM/RPD usage ratio, breaking ties by EMA latency.</div>
+              </button>
+              <button class="strategy-option" data-strategy="fill_first">
+                <div class="strategy-name">Fill First</div>
+                <div class="strategy-desc">Uses keys strictly in ID order until exhausted or cooled down.</div>
+              </button>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Model Round Robin inside Tier</div>
+                <div class="toggle-desc">Rotates candidate models within the same tier (e.g., gemini-3.5-flash-lite &amp; 3.1-flash-lite).</div>
+              </div>
+              <input type="checkbox" id="toggle-model-rr" />
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Prefer Unlimited Live WS for Plain Text</div>
+                <div class="toggle-desc">Routes plain-text auto/fast calls to Live API WS first. Vision, tools &amp; JSON strictly skip Live.</div>
+              </div>
+              <input type="checkbox" id="toggle-prefer-live" />
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Enable Live API WS Fallback</div>
+                <div class="toggle-desc">Allows fallback to BidiGenerateContent Unlimited RPM/RPD models when compatible.</div>
+              </div>
+              <input type="checkbox" id="toggle-live-fallback" />
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Enable Decisions API Classifier</div>
+                <div class="toggle-desc">Uses Gemini Decisions API to classify ambiguous prompts for `model: "auto"`.</div>
+              </div>
+              <input type="checkbox" id="toggle-decision-cls" />
+            </div>
+          </div>
+        </section>
+
+        <!-- GEMINI KEYS -->
+        <section class="tab-panel hidden" id="tab-keys">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Add Single Gemini Key</div>
+              </div>
+              <form id="add-key-form" class="form-row">
+                <div class="field">
+                  <label for="new-key-label">Label</label>
+                  <input id="new-key-label" class="input" placeholder="e.g. account-a" />
+                </div>
+                <div class="field">
+                  <label for="new-key-weight">Weight</label>
+                  <input id="new-key-weight" type="number" min="1" max="100" value="1" class="input" />
+                </div>
+                <div class="field">
+                  <label for="new-key-value">API Key</label>
+                  <input id="new-key-value" type="password" class="input" placeholder="AIza... or AQ...." required />
+                </div>
+                <button type="submit" class="btn btn-primary">Add Key</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Bulk Import Keys</div>
+                <div class="card-sub">One per line: <code>label=key</code>, <code>label:key</code>, or raw key.</div>
+              </div>
+              <form id="bulk-key-form">
+                <div class="field">
+                  <textarea id="bulk-key-text" class="textarea" placeholder="proj-1=AIza...&#10;proj-2=AIza..."></textarea>
+                </div>
+                <button type="submit" class="btn btn-primary">Import Batch</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Upstream Gemini Key Pool</div>
+                <div class="card-sub">Keys are masked at rest in UI; edits apply immediately.</div>
+              </div>
+              <button class="btn btn-sm" id="test-all-keys-btn">Test All Keys</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Label</th>
+                    <th>Masked Key</th>
+                    <th>Status</th>
+                    <th>Weight</th>
+                    <th>Requests / Err</th>
+                    <th>Avg Latency</th>
+                    <th>Last Error</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="keys-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- QUOTAS -->
+        <section class="tab-panel hidden" id="tab-quotas">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Model Quota Meters</div>
+                <div class="card-sub" id="quota-subtitle">Pacific Day: --</div>
+              </div>
+            </div>
+            <div class="quota-grid" id="quota-grid"></div>
+          </div>
+        </section>
+
+        <!-- CLIENT KEYS -->
+        <section class="tab-panel hidden" id="tab-client-keys">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Mint Per-App Client Key</div>
+                <div class="card-sub">Keys created here work alongside `.env` `ROUTER_API_KEYS` and are shown only once.</div>
+              </div>
+            </div>
+            <div id="new-client-secret" class="secret-box hidden">
+              <div>
+                <div class="card-sub">Copy this key now — it will never be shown again:</div>
+                <div class="mono" id="new-client-secret-val"></div>
+              </div>
+              <button class="btn btn-sm btn-primary" id="copy-secret-btn">Copy Key</button>
+            </div>
+            <form id="create-client-key-form" class="form-row">
+              <div class="field">
+                <label for="ck-name">App Name</label>
+                <input id="ck-name" class="input" placeholder="e.g. artemis-runner" required />
+              </div>
+              <div class="field">
+                <label for="ck-rpm">RPM Limit (0 = unlimited)</label>
+                <input id="ck-rpm" type="number" min="0" value="0" class="input" />
+              </div>
+              <div class="field">
+                <label for="ck-models">Allowed Models (CSV, blank = all)</label>
+                <input id="ck-models" class="input" placeholder="auto, balanced, fast" />
+              </div>
+              <button type="submit" class="btn btn-primary">Mint Key</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Active Client Keys</div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Name</th>
+                    <th>Prefix</th>
+                    <th>Status</th>
+                    <th>RPM Limit</th>
+                    <th>Allowed Models</th>
+                    <th>Requests</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="client-keys-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- REQUEST LOGS -->
+        <section class="tab-panel hidden" id="tab-logs">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Request Logs</div>
+              <button class="btn btn-sm" id="export-csv-btn">Export CSV</button>
+            </div>
+            <div class="form-row" style="margin-bottom:14px;">
+              <div class="field">
+                <label for="log-search">Search</label>
+                <input id="log-search" class="input" placeholder="model, key, error..." />
+              </div>
+              <div class="field">
+                <label for="log-tier">Tier</label>
+                <select id="log-tier" class="select">
+                  <option value="">All tiers</option>
+                  <option value="unlimited-live">unlimited-live</option>
+                  <option value="fast">fast</option>
+                  <option value="balanced">balanced</option>
+                  <option value="smart">smart</option>
+                  <option value="embeddings">embeddings</option>
+                  <option value="audio">audio</option>
+                  <option value="decisions">decisions</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="log-status">Status</label>
+                <select id="log-status" class="select">
+                  <option value="">All</option>
+                  <option value="ok">2xx / 3xx OK</option>
+                  <option value="error">4xx / 5xx Error</option>
+                </select>
+              </div>
+              <button class="btn btn-sm" id="log-filter-btn">Filter</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Client</th>
+                    <th>Requested</th>
+                    <th>Routed Model</th>
+                    <th>Tier / Transport</th>
+                    <th>Key</th>
+                    <th>Status</th>
+                    <th>Latency</th>
+                    <th>Tokens (in/out)</th>
+                  </tr>
+                </thead>
+                <tbody id="logs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- PLAYGROUND -->
+        <section class="tab-panel hidden" id="tab-playground">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Streaming Chat Playground</div>
+                <div class="card-sub">Sends a live request to `/v1/chat/completions` using a client API key.</div>
+              </div>
+            </div>
+            <form id="playground-form">
+              <div class="form-row" style="margin-bottom:12px;">
+                <div class="field">
+                  <label for="pg-api-key">Client API Key (Bearer)</label>
+                  <input id="pg-api-key" type="password" class="input" placeholder="sk-l2skd-..." required />
+                </div>
+                <div class="field">
+                  <label for="pg-model">Model</label>
+                  <select id="pg-model" class="select">
+                    <option value="auto">auto</option>
+                    <option value="balanced">balanced</option>
+                    <option value="fast">fast</option>
+                    <option value="smart">smart</option>
+                    <option value="unlimited-live">unlimited-live</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                    <option value="gemini-4-live">gemini-4-live</option>
+                  </select>
+                </div>
+                <label class="checkbox-row" style="margin:0 0 8px;">
+                  <input type="checkbox" id="pg-stream" checked />
+                  <span>Stream SSE</span>
+                </label>
+              </div>
+              <div class="field">
+                <label for="pg-prompt">Prompt</label>
+                <textarea id="pg-prompt" class="textarea" placeholder="Ask something short to inspect routing headers...">Say hello in 10 words and tell me which day it is.</textarea>
+              </div>
+              <button type="submit" class="btn btn-primary" id="pg-send-btn">Send Request</button>
+            </form>
+            <div class="headers-strip" id="pg-headers"></div>
+            <div class="field" style="margin-top:12px;">
+              <label>Response</label>
+              <div class="playground-output" id="pg-output"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECURITY & AUDIT -->
+        <section class="tab-panel hidden" id="tab-security">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Change Admin Password</div>
+                <div class="card-sub">Stored as salted scrypt hash in SQLite; overrides `ADMIN_TOKEN` for UI login.</div>
+              </div>
+              <form id="change-pw-form">
+                <div class="field">
+                  <label for="pw-current">Current Password / Token</label>
+                  <input id="pw-current" type="password" class="input" required />
+                </div>
+                <div class="field">
+                  <label for="pw-new">New Password (min 8 chars)</label>
+                  <input id="pw-new" type="password" class="input" minlength="8" required />
+                </div>
+                <button type="submit" class="btn btn-primary">Update Password</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">Active Sessions</div>
+                </div>
+                <button class="btn btn-sm btn-danger" id="revoke-sessions-btn">Revoke All</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>User</th>
+                      <th>IP</th>
+                      <th>Last Seen</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sessions-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Audit Log</div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Actor</th>
+                    <th>Action</th>
+                    <th>Target</th>
+                    <th>IP</th>
+                    <th>Detail</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
     </div>
+  </div>
 
-    <div class="card">
-      <strong>Quick OpenAI Chat Tester</strong>
-      <div class="row" style="margin-top:10px;">
-        <input id="clientKey" type="password" placeholder="Router API Key (sk-l2skd-...)" style="width:240px" />
-        <select id="testModel">
-          <option value="auto">auto (Smart Router)</option>
-          <option value="fast">fast (Gemma 4 Pool)</option>
-          <option value="balanced">balanced (Flash Lite Pool)</option>
-          <option value="smart">smart (20-RPD Pool)</option>
-          <option value="unlimited-live">unlimited-live (WS Bridge)</option>
-          <option value="live-thinking">live-thinking (WS Thinking)</option>
-        </select>
-        <button onclick="runChatTest()">Send Test</button>
-      </div>
-      <textarea id="testPrompt" rows="2" style="width:100%; margin-top:8px;">Say hello in one short Vietnamese sentence.</textarea>
-      <pre id="testOutput">Waiting for test...</pre>
-    </div>
-
-    <div class="card">
-      <strong>Model Quota Meters (Aggregated Across Enabled Keys)</strong>
-      <div style="overflow:auto; margin-top:8px;">
-        <table>
-          <thead><tr><th>Model</th><th>Tier</th><th>Transport</th><th>RPM (60s)</th><th>TPM (60s)</th><th>RPD (Today PT)</th><th>Caps</th></tr></thead>
-          <tbody id="modelsBody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="card">
-      <strong>Recent Routed Requests</strong>
-      <div style="overflow:auto; margin-top:8px;">
-        <table>
-          <thead><tr><th>Time</th><th>Requested</th><th>Routed</th><th>Tier</th><th>Transport</th><th>Classifier</th><th>Status</th><th>Latency</th><th>Tokens</th><th>Attempts</th></tr></thead>
-          <tbody id="logsBody"></tbody>
-        </table>
-      </div>
-    </div>
-  </main>
-
-  <script>
-    const tokEl = document.getElementById('adminToken');
-    const cKeyEl = document.getElementById('clientKey');
-    tokEl.value = localStorage.getItem('l2skd_admin_token') || '';
-    cKeyEl.value = localStorage.getItem('l2skd_client_key') || '';
-
-    function headers() {
-      return { 'Content-Type': 'application/json', 'X-Admin-Token': tokEl.value.trim() };
-    }
-
-    async function saveTokenAndLoad() {
-      localStorage.setItem('l2skd_admin_token', tokEl.value.trim());
-      await refreshAll();
-    }
-
-    function fmtLimit(used, limit) {
-      if (limit === null || limit === undefined) return `${used} / ∞`;
-      return `${used} / ${limit}`;
-    }
-
-    function pct(used, limit) {
-      if (!limit) return 0;
-      return Math.min(100, Math.round((used / limit) * 100));
-    }
-
-    async function refreshAll() {
-      const [sRes, lRes] = await Promise.all([
-        fetch('/admin/api/status', { headers: headers() }),
-        fetch('/admin/api/logs?limit=50', { headers: headers() })
-      ]);
-      if (!sRes.ok) {
-        alert('Admin auth failed or error: HTTP ' + sRes.status);
-        return;
-      }
-      const status = await sRes.json();
-      const logs = lRes.ok ? (await lRes.json()).logs : [];
-
-      document.getElementById('statKeys').textContent = `${status.active_keys} / ${status.total_keys}`;
-      document.getElementById('statCooldowns').textContent = status.cooldowns.length;
-      document.getElementById('statDecision').textContent = status.config.enable_decision_classifier ? 'ON' : 'OFF';
-      document.getElementById('statLive').textContent = status.config.enable_live_fallback ? 'ON' : 'OFF';
-      document.getElementById('toggleDecision').checked = status.config.enable_decision_classifier;
-      document.getElementById('toggleLive').checked = status.config.enable_live_fallback;
-
-      const keysBody = document.getElementById('keysBody');
-      keysBody.innerHTML = status.keys.map(k => `
-        <tr>
-          <td class="mono">${k.id}</td>
-          <td>${k.label}</td>
-          <td class="mono">${k.masked_key}</td>
-          <td><span class="badge ${k.enabled ? 'ok' : 'warn'}">${k.enabled ? 'enabled' : 'disabled'}</span></td>
-          <td class="mono">${k.total_requests} / ${k.total_errors}</td>
-          <td class="mono" style="color:var(--red); max-width:260px;">${k.last_error || ''}</td>
-          <td class="row">
-            <button onclick="testKey(${k.id})">Test</button>
-            <button onclick="toggleKey(${k.id}, ${!k.enabled})">${k.enabled ? 'Disable' : 'Enable'}</button>
-            <button class="danger" onclick="delKey(${k.id})">Delete</button>
-          </td>
-        </tr>`).join('');
-
-      const activeKeys = Math.max(1, status.active_keys);
-      const modelsBody = document.getElementById('modelsBody');
-      modelsBody.innerHTML = status.models.map(m => {
-        const rpmU = m.slots.reduce((a, s) => a + s.rpm_used, 0);
-        const tpmU = m.slots.reduce((a, s) => a + s.tpm_used, 0);
-        const rpdU = m.slots.reduce((a, s) => a + s.rpd_used, 0);
-        const rpmL = m.rpm_limit === null ? null : m.rpm_limit * activeKeys;
-        const tpmL = m.tpm_limit === null ? null : m.tpm_limit * activeKeys;
-        const rpdL = m.rpd_limit === null ? null : m.rpd_limit * activeKeys;
-        const caps = [
-          m.supports_tools ? 'tools' : '',
-          m.supports_json_schema ? 'json' : '',
-          m.supports_vision ? 'vision' : ''
-        ].filter(Boolean).join(', ');
-        return `
-          <tr>
-            <td class="mono">${m.id}</td>
-            <td><span class="badge">${m.tier}</span></td>
-            <td class="mono">${m.transport}</td>
-            <td><div class="mono">${fmtLimit(rpmU, rpmL)}</div><div class="bar"><div style="width:${pct(rpmU, rpmL)}%"></div></div></td>
-            <td><div class="mono">${fmtLimit(tpmU, tpmL)}</div><div class="bar"><div style="width:${pct(tpmU, tpmL)}%"></div></div></td>
-            <td><div class="mono">${fmtLimit(rpdU, rpdL)}</div><div class="bar"><div style="width:${pct(rpdU, rpdL)}%"></div></div></td>
-            <td class="sub">${caps || '-'}</td>
-          </tr>`;
-      }).join('');
-
-      const logsBody = document.getElementById('logsBody');
-      logsBody.innerHTML = logs.map(l => {
-        const t = new Date(l.ts * 1000).toLocaleTimeString();
-        const stCls = l.status_code < 300 ? 'ok' : (l.status_code === 429 ? 'warn' : 'err');
-        return `
-          <tr>
-            <td class="mono">${t}</td>
-            <td class="mono">${l.requested_model}</td>
-            <td class="mono">${l.routed_model || '-'}</td>
-            <td>${l.tier || '-'}</td>
-            <td class="mono">${l.transport || '-'}</td>
-            <td>${l.classifier || '-'}</td>
-            <td><span class="badge ${stCls}">${l.status_code}</span></td>
-            <td class="mono">${l.latency_ms}ms</td>
-            <td class="mono">${l.prompt_tokens}/${l.completion_tokens}</td>
-            <td class="mono">${l.attempts}</td>
-          </tr>`;
-      }).join('');
-    }
-
-    async function updateConfig() {
-      await fetch('/admin/api/config', {
-        method: 'PATCH',
-        headers: headers(),
-        body: JSON.stringify({
-          enable_decision_classifier: document.getElementById('toggleDecision').checked,
-          enable_live_fallback: document.getElementById('toggleLive').checked,
-        })
-      });
-      await refreshAll();
-    }
-
-    async function addKey() {
-      const api_key = document.getElementById('newKeyVal').value.trim();
-      const label = document.getElementById('newKeyLabel').value.trim() || undefined;
-      if (!api_key) return;
-      const r = await fetch('/admin/api/keys', { method: 'POST', headers: headers(), body: JSON.stringify({ api_key, label }) });
-      if (!r.ok) alert('Failed: ' + await r.text());
-      document.getElementById('newKeyVal').value = '';
-      await refreshAll();
-    }
-
-    async function toggleKey(id, enabled) {
-      await fetch(`/admin/api/keys/${id}`, { method: 'PATCH', headers: headers(), body: JSON.stringify({ enabled }) });
-      await refreshAll();
-    }
-
-    async function delKey(id) {
-      if (!confirm('Delete key #' + id + '?')) return;
-      await fetch(`/admin/api/keys/${id}`, { method: 'DELETE', headers: headers() });
-      await refreshAll();
-    }
-
-    async function testKey(id) {
-      const r = await fetch(`/admin/api/keys/${id}/test`, { method: 'POST', headers: headers() });
-      alert(JSON.stringify(await r.json(), null, 2));
-    }
-
-    async function clearCooldowns() {
-      await fetch('/admin/api/cooldowns/clear', { method: 'POST', headers: headers() });
-      await refreshAll();
-    }
-
-    async function runChatTest() {
-      const ck = cKeyEl.value.trim();
-      localStorage.setItem('l2skd_client_key', ck);
-      const out = document.getElementById('testOutput');
-      out.textContent = 'Sending...';
-      const r = await fetch('/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ck },
-        body: JSON.stringify({
-          model: document.getElementById('testModel').value,
-          messages: [{ role: 'user', content: document.getElementById('testPrompt').value }],
-          stream: false
-        })
-      });
-      const meta = [
-        `HTTP ${r.status}`,
-        `Selected: ${r.headers.get('X-Router-Selected-Model')}`,
-        `Tier: ${r.headers.get('X-Router-Tier')}`,
-        `Transport: ${r.headers.get('X-Router-Transport')}`,
-        `Classifier: ${r.headers.get('X-Router-Classifier')}`,
-        `Attempts: ${r.headers.get('X-Router-Attempts')}`,
-      ].join(' | ');
-      out.textContent = meta + '\n\n' + JSON.stringify(await r.json(), null, 2);
-      if (tokEl.value.trim()) refreshAll();
-    }
-
-    if (tokEl.value.trim()) refreshAll();
-  </script>
+  <div class="toast-container" id="toasts" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
 </body>
 </html>

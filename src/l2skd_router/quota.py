@@ -1,15 +1,18 @@
-"""Quota scheduler, token estimator, and cooldown classification."""
+"""Quota scheduler with round-robin, weighted round-robin, least-loaded, and fill-first strategies."""
 
 from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import MODEL_CATALOG, TIER_POOLS, ModelSpec
-from .db import KeyRecord, RouterDB, next_pacific_midnight_ts
+from .db import KeyRecord, RouterDB, current_pacific_day, next_pacific_midnight_ts
+
+VALID_STRATEGIES = ("round_robin", "weighted_round_robin", "least_loaded", "fill_first")
 
 
 def estimate_tokens(
@@ -85,10 +88,74 @@ class CandidateSlot:
 
 
 class QuotaScheduler:
-    """Selects optimal (API key, model) slots respecting RPM/TPM/RPD & cooldowns."""
+    """Selects optimal (API key, model) slots respecting strategy, RPM/TPM/RPD & cooldowns."""
 
     def __init__(self, db: RouterDB) -> None:
         self.db = db
+        self._rr_lock = threading.Lock()
+        self._key_rr_cursors: Dict[str, int] = {}
+        self._model_rr_cursors: Dict[str, int] = {}
+        # Nginx smooth weighted round-robin state: scope -> {key_id: current_weight}
+        self._swrr_state: Dict[str, Dict[int, int]] = {}
+
+    def _rotate_list(self, items: List[Any], cursor_map: Dict[str, int], scope: str) -> List[Any]:
+        if len(items) <= 1:
+            return items
+        with self._rr_lock:
+            idx = cursor_map.get(scope, 0) % len(items)
+            cursor_map[scope] = idx + 1
+        return items[idx:] + items[:idx]
+
+    def _order_swrr(self, slots: List[CandidateSlot], scope: str) -> List[CandidateSlot]:
+        """Nginx smooth weighted round-robin ordering across healthy candidate keys."""
+        if len(slots) <= 1:
+            return slots
+        with self._rr_lock:
+            state = self._swrr_state.setdefault(scope, {})
+            active_ids = {s.key.id for s in slots}
+            # Remove deleted/unavailable keys from state
+            for stale_id in list(state.keys()):
+                if stale_id not in active_ids:
+                    state.pop(stale_id, None)
+
+            total_weight = sum(max(1, s.key.weight) for s in slots)
+            best_slot: Optional[CandidateSlot] = None
+            best_cw = -10**9
+            for s in slots:
+                w = max(1, s.key.weight)
+                cw = state.get(s.key.id, 0) + w
+                state[s.key.id] = cw
+                if cw > best_cw:
+                    best_cw = cw
+                    best_slot = s
+            if best_slot is not None:
+                state[best_slot.key.id] -= total_weight
+
+            # Return best_slot first, then the rest ordered by descending current weight
+            rest = [s for s in slots if s is not best_slot]
+            rest.sort(key=lambda s: state.get(s.key.id, 0), reverse=True)
+            return ([best_slot] + rest) if best_slot is not None else slots
+
+    def _order_tier_models(
+        self,
+        models: Sequence[ModelSpec],
+        *,
+        model_round_robin: bool,
+        strategy: str,
+    ) -> List[ModelSpec]:
+        if not model_round_robin or strategy == "fill_first":
+            return list(models)
+        # Group contiguous models by tier and rotate inside each tier
+        ordered: List[ModelSpec] = []
+        idx = 0
+        while idx < len(models):
+            tier = models[idx].tier
+            group: List[ModelSpec] = []
+            while idx < len(models) and models[idx].tier == tier:
+                group.append(models[idx])
+                idx += 1
+            ordered.extend(self._rotate_list(group, self._model_rr_cursors, f"tier:{tier}"))
+        return ordered
 
     def build_model_list(
         self,
@@ -134,18 +201,21 @@ class QuotaScheduler:
         require_vision: bool = False,
         now_ts: Optional[float] = None,
         enforce_capabilities: bool = True,
+        strategy: str = "round_robin",
+        model_round_robin: bool = False,
     ) -> List[CandidateSlot]:
         ts = now_ts if now_ts is not None else time.time()
         keys = self.db.list_keys(enabled_only=True)
         if not keys:
             return []
 
-        candidates: List[CandidateSlot] = []
-        tier_rank: Dict[str, int] = {}
-        for idx, spec in enumerate(models):
-            tier_rank.setdefault(spec.tier, idx)
+        norm_strategy = strategy if strategy in VALID_STRATEGIES else "round_robin"
+        ordered_models = self._order_tier_models(
+            models, model_round_robin=model_round_robin, strategy=norm_strategy
+        )
 
-        for model_order, spec in enumerate(models):
+        candidates: List[CandidateSlot] = []
+        for model_order, spec in enumerate(ordered_models):
             if enforce_capabilities:
                 if require_tools and not spec.supports_tools:
                     continue
@@ -170,11 +240,16 @@ class QuotaScheduler:
                 if tpm_limit is not None and (tpm_u + est_tokens) > tpm_limit:
                     continue
 
-                # Normalized load score: lower is fresher
                 rpm_ratio = (rpm_u / rpm_limit) if rpm_limit else 0.0
                 tpm_ratio = ((tpm_u + est_tokens) / tpm_limit) if tpm_limit else 0.0
                 rpd_ratio = (rpd_u / rpd_limit) if rpd_limit else 0.0
-                load = max(rpm_ratio, tpm_ratio) * 0.65 + rpd_ratio * 0.35 + (model_order * 0.01)
+                err_penalty = 0.5 if key.consecutive_errors >= 3 else 0.0
+                load = (
+                    max(rpm_ratio, tpm_ratio) * 0.65
+                    + rpd_ratio * 0.35
+                    + err_penalty
+                    + (model_order * 0.01)
+                )
                 tier_slots.append(
                     CandidateSlot(
                         key=key,
@@ -186,8 +261,27 @@ class QuotaScheduler:
                     )
                 )
 
-            tier_slots.sort(key=lambda s: s.load_score)
-            candidates.extend(tier_slots)
+            if not tier_slots:
+                continue
+
+            # Split healthy keys from degraded keys (>=3 consecutive errors)
+            healthy = [s for s in tier_slots if s.key.consecutive_errors < 3]
+            degraded = [s for s in tier_slots if s.key.consecutive_errors >= 3]
+
+            def _apply_strategy(group: List[CandidateSlot], scope_suffix: str) -> List[CandidateSlot]:
+                if len(group) <= 1:
+                    return group
+                if norm_strategy == "fill_first":
+                    return sorted(group, key=lambda s: s.key.id)
+                if norm_strategy == "least_loaded":
+                    return sorted(group, key=lambda s: (s.load_score, s.key.avg_latency_ms))
+                if norm_strategy == "weighted_round_robin":
+                    return self._order_swrr(group, f"swrr:{spec.tier}:{scope_suffix}")
+                # Default: round_robin
+                return self._rotate_list(group, self._key_rr_cursors, f"rr:{spec.tier}:{scope_suffix}")
+
+            candidates.extend(_apply_strategy(healthy, "h"))
+            candidates.extend(_apply_strategy(degraded, "d"))
 
         return candidates
 
@@ -276,6 +370,8 @@ class QuotaScheduler:
             )
         return {
             "timestamp": ts,
+            "pacific_day": current_pacific_day(ts),
+            "next_pacific_reset_ts": next_pacific_midnight_ts(ts),
             "active_keys": sum(1 for k in keys if k.enabled),
             "total_keys": len(keys),
             "cooldowns": list(cooldowns.values()),

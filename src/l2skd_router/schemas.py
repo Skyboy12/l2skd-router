@@ -1,10 +1,17 @@
-"""OpenAI-compatible Pydantic schemas."""
+"""OpenAI-compatible Pydantic schemas and Admin API request models."""
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
+
+LoadBalanceStrategy = Literal[
+    "round_robin",
+    "weighted_round_robin",
+    "least_loaded",
+    "fill_first",
+]
 
 
 class ChatCompletionRequest(BaseModel):
@@ -50,16 +57,50 @@ class DecisionRequest(BaseModel):
 class AddKeyRequest(BaseModel):
     api_key: str = Field(..., min_length=10)
     label: Optional[str] = None
+    weight: int = Field(default=1, ge=1, le=100)
+
+
+class BulkAddKeysRequest(BaseModel):
+    raw_text: str = Field(..., min_length=10)
+    default_weight: int = Field(default=1, ge=1, le=100)
 
 
 class UpdateKeyRequest(BaseModel):
     label: Optional[str] = None
     enabled: Optional[bool] = None
+    weight: Optional[int] = Field(default=None, ge=1, le=100)
 
 
 class UpdateConfigRequest(BaseModel):
     enable_decision_classifier: Optional[bool] = None
     enable_live_fallback: Optional[bool] = None
+    lb_strategy: Optional[LoadBalanceStrategy] = None
+    enable_model_round_robin: Optional[bool] = None
+    prefer_live_for_plain_text: Optional[bool] = None
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(default="admin", max_length=64)
+    password: str = Field(..., min_length=1, max_length=512)
+    remember: bool = False
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=512)
+    new_password: str = Field(..., min_length=8, max_length=512)
+
+
+class ClientKeyCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    rpm_limit: int = Field(default=0, ge=0, le=100000)
+    allowed_models: Optional[List[str]] = None
+
+
+class ClientKeyUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    enabled: Optional[bool] = None
+    rpm_limit: Optional[int] = Field(default=None, ge=0, le=100000)
+    allowed_models: Optional[List[str]] = None
 
 
 def openai_error_body(

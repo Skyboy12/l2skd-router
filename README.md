@@ -1,6 +1,6 @@
-# L2SKD OpenAI-Compatible Gemini Router
+# L2SKD OpenAI-Compatible Gemini Router (v0.2.0)
 
-Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Free-tier** high-quota models across three coordinated pools:
+Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Free-tier** high-quota models across three coordinated pools, with **round-robin load balancing**, **session-authenticated Operations Console**, **per-app client keys**, **24h metrics**, and **Prometheus `/metrics`**.
 
 1. **REST Pool**
    - **`fast` (Gemma 4 Pool):** `gemma-4-31b-it` + `gemma-4-26b-a4b-it` — **28.8K RPD** combined (soft-capped at **14K TPM/model** to avoid `429`). Automatically folds `system` messages into the first `user` message.
@@ -21,10 +21,18 @@ Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Fre
      - `gemini-2.5-flash-native-audio-preview-12-2025` (Unlimited RPM/RPD, **1M TPM**)
    - Requests `AUDIO` + `output_audio_transcription`, discards raw PCM audio, and streams transcript deltas as OpenAI SSE `chat.completion.chunk` events.
 
+## What's New in v0.2.0
+
+- **Load Balancing:** `round_robin` (default), `weighted_round_robin` (Nginx SWWR), `least_loaded` (usage ratio + EMA latency), and `fill_first` — plus optional in-tier model round-robin.
+- **Auth & Security:** Dedicated `/login` page, `scrypt` password hashing, `httpOnly` `l2skd_session` cookies, per-IP login rate limiting (`429` + `Retry-After`), active session management, audit logs, and strict CSP (`SecurityHeadersMiddleware`).
+- **Per-App Client Keys:** Mint `sk-l2skd-...` keys (shown once) with RPM limits and model allowlists alongside `.env` `ROUTER_API_KEYS`.
+- **Observability:** Real streaming SSE token usage recording, 24h hourly SVG chart, filtered logs + CSV export, bulk Gemini key import + Test All, and Prometheus `GET /metrics`.
+
 ## Public Deployment
 
 - **OpenAI Base URL:** `https://router.example.com/v1`
-- **Admin Dashboard:** `https://router.example.com/admin`
+- **Admin Dashboard:** `https://router.example.com/admin` (redirects to `/login`)
+- **Prometheus Metrics:** `https://router.example.com/metrics`
 - **Health Check:** `https://router.example.com/health`
 - **Host:** Proxmox VE node `<pve-node>` → LXC container (`l2skd-router`, `192.168.1.100:8000`)
 - **Tunnel:** Cloudflare Tunnel `<cloudflare-tunnel>` → `router.example.com` (proxied HTTPS)
@@ -66,6 +74,8 @@ Every `/v1/chat/completions` response includes:
 - `X-Router-Transport` (`rest` or `live-ws`)
 - `X-Router-Classifier` (`rule`, `decision-api`, `cache`, `heuristic`, `explicit`)
 - `X-Router-Attempts`
+- `X-Router-Strategy`
+- `X-Router-Key`
 
 ## Local Development & Tests
 

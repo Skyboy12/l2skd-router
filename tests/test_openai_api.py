@@ -27,12 +27,14 @@ class StubRest:
             raw_model=model_spec.id,
         )
 
-    async def open_stream(self, *, api_key, model_spec, request_body, exposed_model):
+    async def open_stream(self, *, api_key, model_spec, request_body, exposed_model, on_complete=None):
         ev = 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}\n\n'
 
         async def _gen():
             yield ev
             yield "data: [DONE]\n\n"
+            if on_complete:
+                on_complete(3, 1)
 
         return ev, _gen()
 
@@ -54,7 +56,7 @@ class StubLive:
             raw_model=model_spec.id,
         )
 
-    async def open_stream(self, *, api_key, model_spec, request_body, exposed_model):
+    async def open_stream(self, *, api_key, model_spec, request_body, exposed_model, on_complete=None):
         ev = 'data: {"id":"l1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}\n\n'
 
         async def _gen():
@@ -102,10 +104,17 @@ def test_health_and_auth_and_chat_and_admin():
         )
         assert rchat.status_code == 200
         assert rchat.json()["choices"][0]["message"]["content"] == "Live Hello!"
-        assert rchat.headers["X-Router-Selected-Model"] == "gemini-4-live"
+        assert rchat.headers["X-Router-Selected-Model"] in (
+            "gemini-4-live",
+            "gemini-3.8-live",
+            "gemini-3.8-live-extended-thinking",
+            "gemini-3.1-flash-live-preview",
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+        )
         assert rchat.headers["X-Router-Transport"] == "live-ws"
 
         # Requests with tools / json_schema / image_url MUST skip unlimited-live
+        balanced_models = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
         rtools = client.post(
             "/v1/chat/completions",
             headers=auth,
@@ -117,7 +126,7 @@ def test_health_and_auth_and_chat_and_admin():
         )
         assert rtools.status_code == 200
         assert rtools.headers["X-Router-Transport"] == "rest"
-        assert rtools.headers["X-Router-Selected-Model"] == "gemini-3.5-flash-lite"
+        assert rtools.headers["X-Router-Selected-Model"] in balanced_models
 
         rjson = client.post(
             "/v1/chat/completions",
@@ -130,7 +139,7 @@ def test_health_and_auth_and_chat_and_admin():
         )
         assert rjson.status_code == 200
         assert rjson.headers["X-Router-Transport"] == "rest"
-        assert rjson.headers["X-Router-Selected-Model"] == "gemini-3.5-flash-lite"
+        assert rjson.headers["X-Router-Selected-Model"] in balanced_models
 
         rimg = client.post(
             "/v1/chat/completions",
@@ -148,7 +157,7 @@ def test_health_and_auth_and_chat_and_admin():
         )
         assert rimg.status_code == 200
         assert rimg.headers["X-Router-Transport"] == "rest"
-        assert rimg.headers["X-Router-Selected-Model"] == "gemini-3.5-flash-lite"
+        assert rimg.headers["X-Router-Selected-Model"] in balanced_models
 
         rstream = client.post(
             "/v1/chat/completions",

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import secrets
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from google import genai
 
 from ..adapters.base import UpstreamError
+from ..auth import ClientAuthContext, require_client_auth
 from ..config import MODEL_CATALOG, VIRTUAL_MODELS
 from ..router import GeminiRouter
 from ..schemas import (
@@ -26,36 +26,6 @@ router = APIRouter(prefix="/v1", tags=["OpenAI-Compatible API"])
 
 def _get_router(request: Request) -> GeminiRouter:
     return request.app.state.router
-
-
-def require_client_auth(
-    request: Request,
-    authorization: Optional[str] = Header(default=None),
-) -> str:
-    allowed = request.app.state.settings.router_api_keys
-    if not allowed:
-        # Local dev mode without configured keys
-        return "anonymous"
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail=openai_error_body(
-                "Missing or invalid Authorization header. Expected 'Bearer <ROUTER_API_KEY>'.",
-                error_type="authentication_error",
-                code="invalid_api_key",
-            ),
-        )
-    token = authorization[7:].strip()
-    if not any(secrets.compare_digest(token, k) for k in allowed):
-        raise HTTPException(
-            status_code=401,
-            detail=openai_error_body(
-                "Incorrect API key provided.",
-                error_type="authentication_error",
-                code="invalid_api_key",
-            ),
-        )
-    return token
 
 
 def _list_model_entries() -> List[Dict[str, Any]]:
@@ -91,12 +61,14 @@ def _list_model_entries() -> List[Dict[str, Any]]:
 
 
 @router.get("/models")
-async def list_models(_: str = Depends(require_client_auth)) -> Dict[str, Any]:
+async def list_models(_: ClientAuthContext = Depends(require_client_auth)) -> Dict[str, Any]:
     return {"object": "list", "data": _list_model_entries()}
 
 
 @router.get("/models/{model_id}")
-async def get_model(model_id: str, _: str = Depends(require_client_auth)) -> JSONResponse:
+async def get_model(
+    model_id: str, _: ClientAuthContext = Depends(require_client_auth)
+) -> JSONResponse:
     for entry in _list_model_entries():
         if entry["id"] == model_id:
             return JSONResponse(entry)
@@ -115,11 +87,14 @@ async def get_model(model_id: str, _: str = Depends(require_client_auth)) -> JSO
 async def chat_completions(
     body: ChatCompletionRequest,
     request: Request,
-    _: str = Depends(require_client_auth),
+    client_auth: ClientAuthContext = Depends(require_client_auth),
 ):
     gw = _get_router(request)
     try:
-        res = await gw.route_chat_completion(body.model_dump(exclude_none=True))
+        res = await gw.route_chat_completion(
+            body.model_dump(exclude_none=True),
+            client_auth=client_auth,
+        )
     except UpstreamError as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -153,11 +128,14 @@ async def chat_completions(
 async def embeddings(
     body: EmbeddingRequest,
     request: Request,
-    _: str = Depends(require_client_auth),
+    client_auth: ClientAuthContext = Depends(require_client_auth),
 ):
     gw = _get_router(request)
     try:
-        res = await gw.route_embeddings(body.model_dump(exclude_none=True))
+        res = await gw.route_embeddings(
+            body.model_dump(exclude_none=True),
+            client_auth=client_auth,
+        )
     except UpstreamError as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -177,7 +155,7 @@ async def audio_transcriptions(
     language: Optional[str] = Form(None),
     prompt: Optional[str] = Form(None),
     response_format: str = Form("json"),
-    _: str = Depends(require_client_auth),
+    client_auth: ClientAuthContext = Depends(require_client_auth),
 ):
     gw = _get_router(request)
     audio_bytes = await file.read()
@@ -194,6 +172,7 @@ async def audio_transcriptions(
             requested_model=model,
             language=language,
             prompt=prompt,
+            client_auth=client_auth,
         )
     except UpstreamError as exc:
         return JSONResponse(
@@ -215,7 +194,7 @@ async def audio_transcriptions(
 async def decisions_proxy(
     body: DecisionRequest,
     request: Request,
-    _: str = Depends(require_client_auth),
+    client_auth: ClientAuthContext = Depends(require_client_auth),
 ):
     """Direct proxy for Gemini Decisions API (200 RPM / 10K RPD per model)."""
     gw = _get_router(request)
@@ -227,6 +206,7 @@ async def decisions_proxy(
         )
     model_id = body.model.replace("models/", "")
     last_err: Optional[str] = None
+    start = time.perf_counter()
     for key in keys:
         if gw.db.get_cooldown(key.id, model_id) is not None:
             continue
@@ -242,10 +222,27 @@ async def decisions_proxy(
                 ),
                 timeout=20.0,
             )
+            latency_ms = int((time.perf_counter() - start) * 1000)
             gw.db.record_usage(key.id, model_id, max(20, len(str(body.input)) // 4))
             gw.db.bump_key_stats(key.id, is_error=False)
+            gw.db.record_key_latency(key.id, latency_ms)
+            gw.db.log_request(
+                endpoint="/v1/decisions",
+                requested_model=body.model,
+                routed_model=model_id,
+                tier="decisions",
+                transport="decisions",
+                classifier="explicit",
+                key_label=key.label,
+                client_key_name=client_auth.name,
+                status_code=200,
+                latency_ms=latency_ms,
+            )
             payload = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
-            return JSONResponse(content=payload)
+            return JSONResponse(
+                content=payload,
+                headers={"X-Router-Key": key.label, "X-Router-Selected-Model": model_id},
+            )
         except Exception as exc:
             last_err = str(exc)
             gw.db.bump_key_stats(key.id, is_error=True, last_error=last_err)
