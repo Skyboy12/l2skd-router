@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import threading
@@ -77,6 +78,100 @@ def inspect_request_requirements(
     return require_tools, require_json, require_vision
 
 
+def _extract_cached_content_id(request_body: Dict[str, Any]) -> Optional[str]:
+    eb = request_body.get("extra_body")
+    if isinstance(eb, dict):
+        g = eb.get("google")
+        if isinstance(g, dict) and isinstance(g.get("cached_content"), str) and g["cached_content"].strip():
+            return g["cached_content"].strip()
+        eb_inner = eb.get("extra_body")
+        if isinstance(eb_inner, dict):
+            g2 = eb_inner.get("google")
+            if isinstance(g2, dict) and isinstance(g2.get("cached_content"), str) and g2["cached_content"].strip():
+                return g2["cached_content"].strip()
+        if isinstance(eb.get("cached_content"), str) and eb["cached_content"].strip():
+            return eb["cached_content"].strip()
+    g_top = request_body.get("google")
+    if isinstance(g_top, dict) and isinstance(g_top.get("cached_content"), str) and g_top["cached_content"].strip():
+        return g_top["cached_content"].strip()
+    cc_top = request_body.get("cached_content")
+    if isinstance(cc_top, str) and cc_top.strip():
+        return cc_top.strip()
+    return None
+
+
+def _summarize_content_for_hash(content: Any) -> str:
+    if isinstance(content, str):
+        return content[:4096]
+    if isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = str(part.get("type", ""))
+            if ptype == "text":
+                parts.append(f"t:{str(part.get('text', ''))[:2048]}")
+            elif ptype == "image_url":
+                img = part.get("image_url")
+                url = str(img.get("url", "")) if isinstance(img, dict) else str(img or "")
+                parts.append(f"img:{len(url)}:{url[:128]}")
+            else:
+                parts.append(f"{ptype}:{len(str(part))}")
+        return "|".join(parts)[:4096]
+    return str(content or "")[:4096]
+
+
+def compute_affinity_key(
+    requested_model: str,
+    request_body: Dict[str, Any],
+    est_tokens: int = 0,
+) -> Optional[str]:
+    """Computes a stable prefix-affinity key for implicit/explicit cache sticking."""
+    cc = _extract_cached_content_id(request_body)
+    if cc:
+        return f"cc:{cc}"
+
+    pck = request_body.get("prompt_cache_key")
+    if isinstance(pck, str) and pck.strip():
+        return f"pck:{requested_model}:{pck.strip()}"
+
+    messages = request_body.get("messages") or []
+    tools = request_body.get("tools") or []
+    system_texts: List[str] = []
+    non_system: List[Dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", ""))
+        if role in ("system", "developer"):
+            system_texts.append(_summarize_content_for_hash(msg.get("content")))
+        else:
+            non_system.append(msg)
+
+    should_pin = (
+        len(non_system) >= 2
+        or bool(system_texts)
+        or bool(tools)
+        or est_tokens >= 1024
+    )
+    if not should_pin:
+        return None
+
+    first_user_prefix = ""
+    for msg in non_system:
+        if str(msg.get("role", "")) == "user":
+            first_user_prefix = _summarize_content_for_hash(msg.get("content"))
+            break
+
+    tools_json = json.dumps(tools, sort_keys=True, ensure_ascii=False) if tools else ""
+    material = json.dumps(
+        [requested_model, system_texts, tools_json, first_user_prefix],
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:20]
+    return f"pfx:{requested_model}:{digest}"
+
+
 @dataclass(frozen=True)
 class CandidateSlot:
     key: KeyRecord
@@ -97,6 +192,61 @@ class QuotaScheduler:
         self._model_rr_cursors: Dict[str, int] = {}
         # Nginx smooth weighted round-robin state: scope -> {key_id: current_weight}
         self._swrr_state: Dict[str, Dict[int, int]] = {}
+        # Prefix-sticky cache affinity: affinity_key -> (key_id, model_id, expires_ts)
+        self._affinity: Dict[str, Tuple[int, str, float]] = {}
+
+    def get_affinity(
+        self, affinity_key: str, now_ts: Optional[float] = None
+    ) -> Optional[Tuple[int, str]]:
+        if not affinity_key:
+            return None
+        ts = now_ts if now_ts is not None else time.time()
+        with self._rr_lock:
+            entry = self._affinity.get(affinity_key)
+            if not entry:
+                return None
+            key_id, model_id, expires_ts = entry
+            if expires_ts <= ts:
+                self._affinity.pop(affinity_key, None)
+                return None
+            return key_id, model_id
+
+    def set_affinity(
+        self,
+        affinity_key: str,
+        key_id: int,
+        model_id: str,
+        ttl_seconds: int = 600,
+        now_ts: Optional[float] = None,
+    ) -> None:
+        if not affinity_key:
+            return
+        ts = now_ts if now_ts is not None else time.time()
+        expires = ts + max(10, int(ttl_seconds))
+        with self._rr_lock:
+            if len(self._affinity) >= 2048:
+                expired = [k for k, v in self._affinity.items() if v[2] <= ts]
+                for k in expired:
+                    self._affinity.pop(k, None)
+                while len(self._affinity) >= 2048:
+                    oldest_key = min(self._affinity.items(), key=lambda kv: kv[1][2])[0]
+                    self._affinity.pop(oldest_key, None)
+            self._affinity[affinity_key] = (key_id, model_id, expires)
+
+    def clear_affinity(self, affinity_key: Optional[str] = None) -> None:
+        with self._rr_lock:
+            if affinity_key is not None:
+                self._affinity.pop(affinity_key, None)
+            else:
+                self._affinity.clear()
+
+    def affinity_count(self, now_ts: Optional[float] = None) -> int:
+        ts = now_ts if now_ts is not None else time.time()
+        with self._rr_lock:
+            expired = [k for k, v in self._affinity.items() if v[2] <= ts]
+            for k in expired:
+                self._affinity.pop(k, None)
+            return len(self._affinity)
 
     def _rotate_list(self, items: List[Any], cursor_map: Dict[str, int], scope: str) -> List[Any]:
         if len(items) <= 1:
@@ -203,6 +353,7 @@ class QuotaScheduler:
         enforce_capabilities: bool = True,
         strategy: str = "round_robin",
         model_round_robin: bool = False,
+        affinity_key: Optional[str] = None,
     ) -> List[CandidateSlot]:
         ts = now_ts if now_ts is not None else time.time()
         keys = self.db.list_keys(enabled_only=True)
@@ -276,12 +427,26 @@ class QuotaScheduler:
                 if norm_strategy == "least_loaded":
                     return sorted(group, key=lambda s: (s.load_score, s.key.avg_latency_ms))
                 if norm_strategy == "weighted_round_robin":
-                    return self._order_swrr(group, f"swrr:{spec.tier}:{scope_suffix}")
+                    return self._order_swrr(group, f"swrr:{spec.id}:{scope_suffix}")
                 # Default: round_robin
-                return self._rotate_list(group, self._key_rr_cursors, f"rr:{spec.tier}:{scope_suffix}")
+                return self._rotate_list(group, self._key_rr_cursors, f"rr:{spec.id}:{scope_suffix}")
 
             candidates.extend(_apply_strategy(healthy, "h"))
             candidates.extend(_apply_strategy(degraded, "d"))
+
+        if affinity_key and candidates:
+            pinned = self.get_affinity(affinity_key, now_ts=ts)
+            if pinned is not None:
+                pinned_key_id, pinned_model_id = pinned
+                for idx, slot in enumerate(candidates):
+                    if (
+                        slot.key.id == pinned_key_id
+                        and slot.model.id == pinned_model_id
+                        and slot.key.consecutive_errors < 3
+                    ):
+                        if idx > 0:
+                            candidates.insert(0, candidates.pop(idx))
+                        break
 
         return candidates
 

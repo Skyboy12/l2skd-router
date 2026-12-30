@@ -223,7 +223,7 @@
     const s = state.status;
     const m = state.metrics;
     if (!s || !m) return;
-    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.2.0");
+    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.2.1");
     document.getElementById("badge-strategy").textContent = (s.config && s.config.lb_strategy) || "round_robin";
     document.getElementById("badge-keys").textContent = s.active_keys + " / " + s.total_keys + " keys";
     document.getElementById("badge-reset").textContent = "PT Reset: " + fmtCountdown(s.next_pacific_reset_ts);
@@ -235,7 +235,11 @@
     document.getElementById("kpi-latency").textContent = m.latency_p50_ms + " / " + m.latency_p95_ms + " ms";
     document.getElementById("kpi-latency-avg").textContent = "Avg " + m.latency_avg_ms + " ms";
     document.getElementById("kpi-tokens").textContent = fmtNum(m.total_tokens);
-    document.getElementById("kpi-tokens-split").textContent = "in " + fmtNum(m.prompt_tokens) + " / out " + fmtNum(m.completion_tokens);
+    document.getElementById("kpi-tokens-split").textContent =
+      "in " + fmtNum(m.prompt_tokens) +
+      " / out " + fmtNum(m.completion_tokens) +
+      " • cached " + fmtNum(m.cached_tokens) +
+      " (" + (m.cache_hit_rate || 0) + "%)";
 
     renderHourlyChart(m.hourly);
     renderBars("dist-keys", m.by_key, "ok");
@@ -249,6 +253,7 @@
       btn.classList.toggle("active", btn.dataset.strategy === cfg.lb_strategy);
     });
     document.getElementById("toggle-model-rr").checked = Boolean(cfg.enable_model_round_robin);
+    document.getElementById("toggle-cache-affinity").checked = Boolean(cfg.enable_cache_affinity);
     document.getElementById("toggle-prefer-live").checked = Boolean(cfg.prefer_live_for_plain_text);
     document.getElementById("toggle-live-fallback").checked = Boolean(cfg.enable_live_fallback);
     document.getElementById("toggle-decision-cls").checked = Boolean(cfg.enable_decision_classifier);
@@ -491,7 +496,14 @@
             el("td", { textContent: r.key_label || "-" }),
             el("td", null, el("span", { className: "badge " + (ok ? "badge-ok" : "badge-err"), textContent: String(r.status_code) })),
             el("td", { className: "num", textContent: r.latency_ms + " ms" }),
-            el("td", { className: "num", textContent: r.prompt_tokens + " / " + r.completion_tokens })
+            el("td", {
+              className: "num",
+              textContent:
+                r.prompt_tokens +
+                " / " +
+                r.completion_tokens +
+                (r.cached_tokens > 0 ? " (c:" + r.cached_tokens + ")" : ""),
+            })
           )
         );
       });
@@ -614,6 +626,9 @@
     });
     document.getElementById("toggle-model-rr").addEventListener("change", (e) => {
       updateConfig({ enable_model_round_robin: e.target.checked });
+    });
+    document.getElementById("toggle-cache-affinity").addEventListener("change", (e) => {
+      updateConfig({ enable_cache_affinity: e.target.checked });
     });
     document.getElementById("toggle-prefer-live").addEventListener("change", (e) => {
       updateConfig({ prefer_live_for_plain_text: e.target.checked });
@@ -743,6 +758,7 @@
           "X-Router-Transport",
           "X-Router-Strategy",
           "X-Router-Key",
+          "X-Router-Cache-Affinity",
           "X-Router-Attempts",
         ].forEach((h) => {
           const val = resp.headers.get(h);

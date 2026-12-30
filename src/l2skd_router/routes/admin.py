@@ -67,6 +67,7 @@ async def health(request: Request) -> Dict[str, Any]:
         "active_gemini_keys": len(keys),
         "lb_strategy": gw.get_lb_strategy(),
         "model_round_robin_enabled": gw.is_model_round_robin_enabled(),
+        "cache_affinity_enabled": gw.is_cache_affinity_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "decision_classifier_enabled": gw.is_decision_classifier_enabled(),
         "live_fallback_enabled": gw.is_live_fallback_enabled(),
@@ -104,6 +105,13 @@ async def prometheus_metrics(request: Request) -> PlainTextResponse:
         "# TYPE l2skd_tokens_24h gauge",
         f'l2skd_tokens_24h{{type="prompt"}} {metrics_24h["prompt_tokens"]}',
         f'l2skd_tokens_24h{{type="completion"}} {metrics_24h["completion_tokens"]}',
+        f'l2skd_tokens_24h{{type="cached"}} {metrics_24h["cached_tokens"]}',
+        "# HELP l2skd_cache_hit_rate_24h Percentage of prompt tokens served from cache over 24h.",
+        "# TYPE l2skd_cache_hit_rate_24h gauge",
+        f'l2skd_cache_hit_rate_24h {metrics_24h["cache_hit_rate"]}',
+        "# HELP l2skd_cache_affinity_entries Active prefix-sticky cache affinity bindings.",
+        "# TYPE l2skd_cache_affinity_entries gauge",
+        f"l2skd_cache_affinity_entries {gw.scheduler.affinity_count()}",
         "# HELP l2skd_latency_ms_24h Request latency percentiles over 24h.",
         "# TYPE l2skd_latency_ms_24h gauge",
         f'l2skd_latency_ms_24h{{quantile="0.5"}} {metrics_24h["latency_p50_ms"]}',
@@ -327,12 +335,14 @@ async def admin_status(
     snap["config"] = {
         "lb_strategy": gw.get_lb_strategy(),
         "enable_model_round_robin": gw.is_model_round_robin_enabled(),
+        "enable_cache_affinity": gw.is_cache_affinity_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "enable_decision_classifier": gw.is_decision_classifier_enabled(),
         "enable_live_fallback": gw.is_live_fallback_enabled(),
         "live_ws_timeout_seconds": gw.settings.live_ws_timeout_seconds,
         "decision_timeout_seconds": gw.settings.decision_timeout_seconds,
     }
+    snap["cache_affinity_entries"] = gw.scheduler.affinity_count()
     snap["keys"] = [k.public_dict() for k in gw.db.list_keys(enabled_only=False)]
     snap["client_keys_count"] = len(gw.db.list_client_keys())
     return snap
@@ -354,6 +364,7 @@ async def admin_get_config(
     return {
         "lb_strategy": gw.get_lb_strategy(),
         "enable_model_round_robin": gw.is_model_round_robin_enabled(),
+        "enable_cache_affinity": gw.is_cache_affinity_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "enable_decision_classifier": gw.is_decision_classifier_enabled(),
         "enable_live_fallback": gw.is_live_fallback_enabled(),
@@ -377,6 +388,10 @@ async def admin_update_config(
         val = "true" if body.enable_model_round_robin else "false"
         gw.db.set_setting("enable_model_round_robin", val)
         changes.append(f"model_rr={val}")
+    if body.enable_cache_affinity is not None:
+        val = "true" if body.enable_cache_affinity else "false"
+        gw.db.set_setting("enable_cache_affinity", val)
+        changes.append(f"cache_affinity={val}")
     if body.prefer_live_for_plain_text is not None:
         val = "true" if body.prefer_live_for_plain_text else "false"
         gw.db.set_setting("prefer_live_for_plain_text", val)
@@ -720,6 +735,7 @@ async def admin_logs_export(
         "latency_ms",
         "prompt_tokens",
         "completion_tokens",
+        "cached_tokens",
         "attempts",
         "error",
     ]

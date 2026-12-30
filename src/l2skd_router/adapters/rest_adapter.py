@@ -50,6 +50,19 @@ def _fold_system_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
     return [{"role": "user", "content": prefix.strip()}] + other
 
 
+def _extract_cached_tokens(usage: Dict[str, Any]) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and details.get("cached_tokens") is not None:
+        return max(0, int(details.get("cached_tokens") or 0))
+    if usage.get("cached_tokens") is not None:
+        return max(0, int(usage.get("cached_tokens") or 0))
+    if usage.get("total_cached_tokens") is not None:
+        return max(0, int(usage.get("total_cached_tokens") or 0))
+    return 0
+
+
 def prepare_rest_payload(
     request_body: Dict[str, Any],
     model_spec: ModelSpec,
@@ -86,6 +99,14 @@ def prepare_rest_payload(
 
     if not model_spec.supports_system_role:
         payload["messages"] = _fold_system_messages(payload["messages"])
+
+    # Passthrough Gemini-specific extensions (e.g., extra_body.google.cached_content, thinking_config)
+    if isinstance(request_body.get("extra_body"), dict):
+        payload["extra_body"] = request_body["extra_body"]
+    if isinstance(request_body.get("google"), dict):
+        payload["google"] = request_body["google"]
+    if isinstance(request_body.get("cached_content"), str) and request_body["cached_content"].strip():
+        payload["cached_content"] = request_body["cached_content"].strip()
 
     return payload
 
@@ -180,11 +201,13 @@ class RestAdapter:
         prompt_t = int(usage.get("prompt_tokens") or 0)
         comp_t = int(usage.get("completion_tokens") or 0)
         total_t = int(usage.get("total_tokens") or (prompt_t + comp_t))
+        cached_t = _extract_cached_tokens(usage)
         return UpstreamCompletion(
             payload=data,
             prompt_tokens=prompt_t,
             completion_tokens=comp_t,
             total_tokens=total_t,
+            cached_tokens=cached_t,
             raw_model=model_spec.id,
         )
 
@@ -195,7 +218,7 @@ class RestAdapter:
         model_spec: ModelSpec,
         request_body: Dict[str, Any],
         exposed_model: str,
-        on_complete: Optional[Callable[[int, int], None]] = None,
+        on_complete: Optional[Callable[..., None]] = None,
     ) -> Tuple[str, AsyncIterator[str]]:
         """Opens and primes an SSE stream. Raises UpstreamError before first yielded chunk."""
         url = f"{GEMINI_OPENAI_BASE_URL}/chat/completions"
@@ -223,7 +246,7 @@ class RestAdapter:
             raise _classify_http_error(resp.status_code, body_bytes.decode("utf-8", "replace"))
 
         line_iter = resp.aiter_lines()
-        usage_stats = {"prompt": 0, "completion": 0}
+        usage_stats = {"prompt": 0, "completion": 0, "cached": 0}
         text_chars = 0
 
         def _rewrite_sse(line: str) -> Optional[str]:
@@ -242,10 +265,13 @@ class RestAdapter:
                         if isinstance(usage, dict):
                             pt = int(usage.get("prompt_tokens") or 0)
                             ct = int(usage.get("completion_tokens") or 0)
+                            cht = _extract_cached_tokens(usage)
                             if pt > 0:
                                 usage_stats["prompt"] = pt
                             if ct > 0:
                                 usage_stats["completion"] = ct
+                            if cht > 0:
+                                usage_stats["cached"] = cht
                         for ch in chunk.get("choices") or []:
                             delta = ch.get("delta") if isinstance(ch, dict) else None
                             if isinstance(delta, dict) and isinstance(delta.get("content"), str):
@@ -297,7 +323,7 @@ class RestAdapter:
                     if comp_tokens <= 0 and text_chars > 0:
                         comp_tokens = max(1, text_chars // 4)
                     try:
-                        on_complete(usage_stats["prompt"], comp_tokens)
+                        on_complete(usage_stats["prompt"], comp_tokens, usage_stats["cached"])
                     except Exception:
                         pass
 

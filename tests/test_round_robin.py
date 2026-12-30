@@ -105,3 +105,22 @@ def test_model_round_robin_inside_tier():
         ]
     finally:
         db.close()
+
+
+def test_round_robin_4_keys_2_models_visits_all_keys():
+    db = RouterDB(":memory:")
+    try:
+        for i in range(1, 5):
+            db.add_key(f"AIzaKeyFourTest{i}00000000", label=f"k{i}")
+        sched = QuotaScheduler(db)
+        models = [
+            MODEL_CATALOG["gemini-3.5-flash-lite"],
+            MODEL_CATALOG["gemini-3.1-flash-lite"],
+        ]
+        picks = [
+            sched.pick_candidates(models, strategy="round_robin")[0].key.label
+            for _ in range(4)
+        ]
+        assert picks == ["k1", "k2", "k3", "k4"]
+    finally:
+        db.close()

@@ -1,4 +1,4 @@
-# L2SKD OpenAI-Compatible Gemini Router (v0.2.0)
+# L2SKD OpenAI-Compatible Gemini Router (v0.2.1)
 
 Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Free-tier** high-quota models across three coordinated pools, with **round-robin load balancing**, **session-authenticated Operations Console**, **per-app client keys**, **24h metrics**, and **Prometheus `/metrics`**.
 
@@ -20,6 +20,12 @@ Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Fre
      - `gemini-3.1-flash-live-preview` (Unlimited RPM/RPD, 65K TPM)
      - `gemini-2.5-flash-native-audio-preview-12-2025` (Unlimited RPM/RPD, **1M TPM**)
    - Requests `AUDIO` + `output_audio_transcription`, discards raw PCM audio, and streams transcript deltas as OpenAI SSE `chat.completion.chunk` events.
+
+## What's New in v0.2.1
+
+- **Prefix-Sticky Cache Affinity (`ENABLE_CACHE_AFFINITY=true`):** Pins multi-turn conversations, system prompts, tool definitions, `prompt_cache_key`, and explicit `cached_content` IDs to the same healthy `(key, model)` slot (default TTL `600s`) to maximize Gemini Implicit Cache hits. Simple single-turn requests still distribute via pure Round-Robin.
+- **Cache Telemetry:** Extracts `cached_tokens` from `usage.prompt_tokens_details.cached_tokens` (both non-stream & SSE streaming), tracks 24h **Cache Hit Rate (%)** in `/admin/api/metrics`, logs, CSV export, and Prometheus (`l2skd_tokens_24h{type="cached"}`, `l2skd_cache_hit_rate_24h`, `l2skd_cache_affinity_entries`).
+- **`extra_body` / `cached_content` Passthrough:** Forwards Gemini-specific extensions safely through `/v1/chat/completions`.
 
 ## What's New in v0.2.0
 
@@ -76,6 +82,7 @@ Every `/v1/chat/completions` response includes:
 - `X-Router-Attempts`
 - `X-Router-Strategy`
 - `X-Router-Key`
+- `X-Router-Cache-Affinity` (`hit`, `miss`, or `off`)
 
 ## Local Development & Tests
 

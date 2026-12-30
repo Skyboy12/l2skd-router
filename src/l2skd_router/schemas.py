@@ -36,6 +36,8 @@ class ChatCompletionRequest(BaseModel):
     seed: Optional[int] = None
     user: Optional[str] = None
     reasoning_effort: Optional[str] = None
+    prompt_cache_key: Optional[str] = None
+    extra_body: Optional[Dict[str, Any]] = None
 
 
 class EmbeddingRequest(BaseModel):
@@ -76,6 +78,7 @@ class UpdateConfigRequest(BaseModel):
     enable_live_fallback: Optional[bool] = None
     lb_strategy: Optional[LoadBalanceStrategy] = None
     enable_model_round_robin: Optional[bool] = None
+    enable_cache_affinity: Optional[bool] = None
     prefer_live_for_plain_text: Optional[bool] = None
 
 

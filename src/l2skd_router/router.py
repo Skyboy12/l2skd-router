@@ -15,7 +15,13 @@ from .auth import ClientAuthContext
 from .classifier import ClassificationResult, SmartClassifier
 from .config import MODEL_ALIASES, MODEL_CATALOG, TIER_POOLS, ModelSpec, Settings
 from .db import RouterDB
-from .quota import VALID_STRATEGIES, QuotaScheduler, estimate_tokens, inspect_request_requirements
+from .quota import (
+    VALID_STRATEGIES,
+    QuotaScheduler,
+    compute_affinity_key,
+    estimate_tokens,
+    inspect_request_requirements,
+)
 
 
 @dataclass
@@ -73,6 +79,12 @@ class GeminiRouter:
         val = self.db.get_setting("enable_model_round_robin")
         if val is None:
             return self.settings.enable_model_round_robin
+        return val.lower() in ("1", "true", "yes", "on")
+
+    def is_cache_affinity_enabled(self) -> bool:
+        val = self.db.get_setting("enable_cache_affinity")
+        if val is None:
+            return self.settings.enable_cache_affinity
         return val.lower() in ("1", "true", "yes", "on")
 
     def is_prefer_live_for_plain_text_enabled(self) -> bool:
@@ -178,6 +190,7 @@ class GeminiRouter:
         attempts: int,
         strategy: str = "round_robin",
         key_label: str = "",
+        cache_affinity_status: str = "off",
     ) -> Dict[str, str]:
         return {
             "X-Router-Requested-Model": requested_model,
@@ -188,6 +201,7 @@ class GeminiRouter:
             "X-Router-Attempts": str(attempts),
             "X-Router-Strategy": strategy,
             "X-Router-Key": key_label,
+            "X-Router-Cache-Affinity": cache_affinity_status,
         }
 
     async def route_chat_completion(
@@ -208,6 +222,12 @@ class GeminiRouter:
         )
         strategy = self.get_lb_strategy()
         model_rr = self.is_model_round_robin_enabled()
+        affinity_key = (
+            compute_affinity_key(requested_model, request_body, est_tokens=est_tokens)
+            if self.is_cache_affinity_enabled()
+            else None
+        )
+        pinned_slot = self.scheduler.get_affinity(affinity_key) if affinity_key else None
 
         models, cls = await self._resolve_chat_plan(
             requested_model,
@@ -227,6 +247,7 @@ class GeminiRouter:
             enforce_capabilities=True,
             strategy=strategy,
             model_round_robin=model_rr,
+            affinity_key=affinity_key,
         )
         if not candidates and requested_model in MODEL_CATALOG:
             candidates = self.scheduler.pick_candidates(
@@ -235,6 +256,7 @@ class GeminiRouter:
                 enforce_capabilities=False,
                 strategy=strategy,
                 model_round_robin=False,
+                affinity_key=affinity_key,
             )
 
         if not candidates:
@@ -275,13 +297,14 @@ class GeminiRouter:
                 if stream:
                     log_id_holder = {"id": 0}
 
-                    def _on_stream_done(prompt_t: int, comp_t: int) -> None:
+                    def _on_stream_done(prompt_t: int, comp_t: int, cached_t: int = 0) -> None:
                         total_ms = int((time.perf_counter() - start) * 1000)
                         if log_id_holder["id"]:
                             self.db.update_request_log_tokens(
                                 log_id_holder["id"],
                                 prompt_tokens=prompt_t if prompt_t > 0 else est_tokens,
                                 completion_tokens=comp_t,
+                                cached_tokens=cached_t,
                                 latency_ms=total_ms,
                             )
                         self.db.record_key_latency(key.id, total_ms)
@@ -293,6 +316,18 @@ class GeminiRouter:
                         exposed_model=requested_model,
                         on_complete=_on_stream_done,
                     )
+                    affinity_status = (
+                        "off"
+                        if not affinity_key
+                        else ("hit" if pinned_slot == (key.id, spec.id) else "miss")
+                    )
+                    if affinity_key:
+                        self.scheduler.set_affinity(
+                            affinity_key,
+                            key.id,
+                            spec.id,
+                            ttl_seconds=self.settings.cache_affinity_ttl_seconds,
+                        )
                     self.db.record_usage(key.id, spec.id, est_tokens)
                     self.db.bump_key_stats(key.id, is_error=False)
                     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -320,6 +355,7 @@ class GeminiRouter:
                         attempts,
                         strategy=strategy,
                         key_label=key.label,
+                        cache_affinity_status=affinity_status,
                     )
                     return RouteResponse(headers=headers, stream=sse_gen)
 
@@ -329,6 +365,18 @@ class GeminiRouter:
                     request_body=request_body,
                     exposed_model=requested_model,
                 )
+                affinity_status = (
+                    "off"
+                    if not affinity_key
+                    else ("hit" if pinned_slot == (key.id, spec.id) else "miss")
+                )
+                if affinity_key:
+                    self.scheduler.set_affinity(
+                        affinity_key,
+                        key.id,
+                        spec.id,
+                        ttl_seconds=self.settings.cache_affinity_ttl_seconds,
+                    )
                 total_tok = completion.total_tokens or est_tokens
                 latency_ms = int((time.perf_counter() - start) * 1000)
                 self.db.record_usage(key.id, spec.id, total_tok)
@@ -347,6 +395,7 @@ class GeminiRouter:
                     latency_ms=latency_ms,
                     prompt_tokens=completion.prompt_tokens,
                     completion_tokens=completion.completion_tokens,
+                    cached_tokens=completion.cached_tokens,
                     attempts=attempts,
                 )
                 headers = self._build_headers(
@@ -358,6 +407,7 @@ class GeminiRouter:
                     attempts,
                     strategy=strategy,
                     key_label=key.label,
+                    cache_affinity_status=affinity_status,
                 )
                 return RouteResponse(headers=headers, completion=completion)
 

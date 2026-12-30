@@ -194,6 +194,7 @@ class RouterDB:
                     latency_ms INTEGER NOT NULL,
                     prompt_tokens INTEGER NOT NULL DEFAULT 0,
                     completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
                     attempts INTEGER NOT NULL DEFAULT 1,
                     error TEXT
                 );
@@ -275,6 +276,10 @@ class RouterDB:
         log_cols = self._table_columns("request_logs")
         if "client_key_name" not in log_cols:
             self._conn.execute("ALTER TABLE request_logs ADD COLUMN client_key_name TEXT;")
+        if "cached_tokens" not in log_cols:
+            self._conn.execute(
+                "ALTER TABLE request_logs ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;"
+            )
         self._conn.commit()
 
     # --- API Keys ---
@@ -607,6 +612,7 @@ class RouterDB:
         latency_ms: int,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        cached_tokens: int = 0,
         attempts: int = 1,
         error: Optional[str] = None,
         client_key_name: Optional[str] = None,
@@ -619,8 +625,8 @@ class RouterDB:
                 INSERT INTO request_logs (
                     ts, endpoint, requested_model, routed_model, tier, transport,
                     classifier, key_label, client_key_name, status_code, latency_ms,
-                    prompt_tokens, completion_tokens, attempts, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    prompt_tokens, completion_tokens, cached_tokens, attempts, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_ts,
@@ -636,6 +642,7 @@ class RouterDB:
                     int(latency_ms),
                     int(prompt_tokens),
                     int(completion_tokens),
+                    max(0, int(cached_tokens)),
                     int(attempts),
                     (error or None)[:500] if error else None,
                 ),
@@ -657,6 +664,7 @@ class RouterDB:
         *,
         prompt_tokens: Optional[int] = None,
         completion_tokens: Optional[int] = None,
+        cached_tokens: Optional[int] = None,
         latency_ms: Optional[int] = None,
     ) -> None:
         if not log_id:
@@ -669,6 +677,9 @@ class RouterDB:
         if completion_tokens is not None and completion_tokens >= 0:
             sets.append("completion_tokens = ?")
             params.append(int(completion_tokens))
+        if cached_tokens is not None and cached_tokens >= 0:
+            sets.append("cached_tokens = ?")
+            params.append(int(cached_tokens))
         if latency_ms is not None and latency_ms >= 0:
             sets.append("latency_ms = ?")
             params.append(int(latency_ms))
@@ -738,7 +749,7 @@ class RouterDB:
             rows = self._conn.execute(
                 """
                 SELECT ts, routed_model, tier, transport, key_label, status_code,
-                       latency_ms, prompt_tokens, completion_tokens
+                       latency_ms, prompt_tokens, completion_tokens, cached_tokens
                 FROM request_logs
                 WHERE ts >= ?
                 ORDER BY ts ASC
@@ -751,6 +762,7 @@ class RouterDB:
         err_count = 0
         prompt_sum = 0
         comp_sum = 0
+        cached_sum = 0
         latencies: List[int] = []
         by_model: Dict[str, int] = {}
         by_key: Dict[str, int] = {}
@@ -763,7 +775,7 @@ class RouterDB:
         bucket_map: Dict[int, Dict[str, Any]] = {}
         for i in range(23, -1, -1):
             b_ts = current_hour_start - i * 3600
-            b = {"hour_ts": b_ts, "requests": 0, "errors": 0, "tokens": 0}
+            b = {"hour_ts": b_ts, "requests": 0, "errors": 0, "tokens": 0, "cached_tokens": 0}
             buckets.append(b)
             bucket_map[b_ts] = b
 
@@ -775,8 +787,10 @@ class RouterDB:
                 err_count += 1
             pt = int(r["prompt_tokens"] or 0)
             ct = int(r["completion_tokens"] or 0)
+            cht = int(r["cached_tokens"] or 0)
             prompt_sum += pt
             comp_sum += ct
+            cached_sum += cht
             lat = int(r["latency_ms"] or 0)
             if lat > 0:
                 latencies.append(lat)
@@ -795,6 +809,7 @@ class RouterDB:
                 if sc >= 400:
                     bucket_map[bh]["errors"] += 1
                 bucket_map[bh]["tokens"] += pt + ct
+                bucket_map[bh]["cached_tokens"] += cht
 
         latencies.sort()
 
@@ -812,6 +827,8 @@ class RouterDB:
             "error_rate": round((err_count / total) * 100.0, 2) if total else 0.0,
             "prompt_tokens": prompt_sum,
             "completion_tokens": comp_sum,
+            "cached_tokens": cached_sum,
+            "cache_hit_rate": round((cached_sum / prompt_sum) * 100.0, 2) if prompt_sum else 0.0,
             "total_tokens": prompt_sum + comp_sum,
             "latency_p50_ms": _pct(0.50),
             "latency_p95_ms": _pct(0.95),

@@ -98,6 +98,7 @@ def create_app(
             "X-Router-Attempts",
             "X-Router-Strategy",
             "X-Router-Key",
+            "X-Router-Cache-Affinity",
         ],
     )
 

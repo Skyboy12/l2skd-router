@@ -474,6 +474,8 @@ class Settings(BaseSettings):
 
     lb_strategy: str = Field(default="round_robin", alias="LB_STRATEGY")
     enable_model_round_robin: bool = Field(default=True, alias="ENABLE_MODEL_ROUND_ROBIN")
+    enable_cache_affinity: bool = Field(default=True, alias="ENABLE_CACHE_AFFINITY")
+    cache_affinity_ttl_seconds: int = Field(default=600, alias="CACHE_AFFINITY_TTL_SECONDS")
     prefer_live_for_plain_text: bool = Field(default=True, alias="PREFER_LIVE_FOR_PLAIN_TEXT")
     enable_decision_classifier: bool = Field(default=True, alias="ENABLE_DECISION_CLASSIFIER")
     enable_live_fallback: bool = Field(default=True, alias="ENABLE_LIVE_FALLBACK")

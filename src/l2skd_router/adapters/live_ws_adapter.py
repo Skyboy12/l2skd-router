@@ -306,7 +306,7 @@ class LiveWsAdapter:
         model_spec: ModelSpec,
         request_body: Dict[str, Any],
         exposed_model: str,
-        on_complete: Optional[Callable[[int, int], None]] = None,
+        on_complete: Optional[Callable[..., None]] = None,
     ) -> Tuple[str, AsyncIterator[str]]:
         """Primes the Live WS stream and yields OpenAI SSE chunks."""
         chunk_id = f"chatcmpl-live-{uuid.uuid4().hex[:20]}"
@@ -383,7 +383,7 @@ class LiveWsAdapter:
             finally:
                 if on_complete is not None:
                     try:
-                        on_complete(est_in, max(1, total_chars // 4))
+                        on_complete(est_in, max(1, total_chars // 4), 0)
                     except Exception:
                         pass
 
