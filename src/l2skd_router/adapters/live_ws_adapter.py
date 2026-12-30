@@ -284,12 +284,14 @@ class LiveWsAdapter:
         resumption_ttl_seconds: float = 5400.0,
         max_sessions: int = 8,
         enable_pool: bool = True,
+        db: Optional[Any] = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.idle_ttl_seconds = idle_ttl_seconds
         self.resumption_ttl_seconds = resumption_ttl_seconds
         self.max_sessions = max(1, int(max_sessions))
         self.enable_pool = enable_pool
+        self._db = db
         self._client_factory = client_factory or (
             lambda api_key: genai.Client(
                 api_key=api_key, http_options={"api_version": "v1beta"}
@@ -310,6 +312,14 @@ class LiveWsAdapter:
                 warm += 1
             if entry.resumption_handle and (ts - entry.resumption_updated_ts) < self.resumption_ttl_seconds:
                 handles += 1
+        if self._db is not None:
+            try:
+                handles = max(
+                    handles,
+                    int(self._db.count_live_sessions(self.resumption_ttl_seconds, now_ts=ts)),
+                )
+            except Exception:
+                pass
         return {
             "warm_ws_sessions": warm,
             "resumption_handles": handles,
@@ -350,7 +360,13 @@ class LiveWsAdapter:
             self._pool.clear()
         for entry in entries:
             await self._close_entry_ws(entry)
-        return len(entries)
+        db_cleared = 0
+        if self._db is not None:
+            try:
+                db_cleared = int(self._db.clear_live_sessions())
+            except Exception:
+                pass
+        return max(len(entries), db_cleared)
 
     async def _evict_if_needed(self, keep_key: Optional[str] = None) -> None:
         ts = time.time()
@@ -394,6 +410,17 @@ class LiveWsAdapter:
             entry = self._pool.get(session_key)
             if entry is None:
                 entry = PooledLiveSession(session_key=session_key, model_id=model_id)
+                if self._db is not None:
+                    try:
+                        saved = self._db.get_live_session(
+                            session_key, max_age_seconds=self.resumption_ttl_seconds
+                        )
+                        if saved and saved.get("model_id") == model_id:
+                            entry.resumption_handle = saved["resumption_handle"]
+                            entry.resumption_updated_ts = float(saved["updated_at"])
+                            entry.sent_turns = list(saved["sent_turns"])
+                    except Exception:
+                        pass
                 self._pool[session_key] = entry
             return entry
 
@@ -631,6 +658,11 @@ class LiveWsAdapter:
                 except Exception:
                     entry.resumption_handle = None
                     entry.resumption_updated_ts = 0.0
+                    if self._db is not None and not entry.session_key.endswith("-dup"):
+                        try:
+                            self._db.delete_live_session(entry.session_key)
+                        except Exception:
+                            pass
                     await self._close_entry_ws(entry)
 
             # 3) Fresh WS connect with full history
@@ -713,6 +745,21 @@ class LiveWsAdapter:
                         else:
                             entry.sent_turns = list(convo_pairs)
                         entry.last_used_ts = time.time()
+                        if (
+                            self._db is not None
+                            and entry.resumption_handle
+                            and not entry.session_key.endswith("-dup")
+                        ):
+                            try:
+                                self._db.save_live_session(
+                                    entry.session_key,
+                                    entry.model_id,
+                                    entry.resumption_handle,
+                                    entry.sent_turns,
+                                    updated_at=entry.resumption_updated_ts or entry.last_used_ts,
+                                )
+                            except Exception:
+                                pass
                         if not self.enable_pool or entry.go_away_received or entry.session_key.endswith("-dup"):
                             await self._close_entry_ws(entry)
                     else:

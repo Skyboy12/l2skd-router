@@ -530,6 +530,9 @@ class Settings(BaseSettings):
     decision_timeout_seconds: float = Field(default=2.5, alias="DECISION_TIMEOUT_SECONDS")
     rest_timeout_seconds: float = Field(default=120.0, alias="REST_TIMEOUT_SECONDS")
     cors_origins_raw: str = Field(default="*", alias="CORS_ORIGINS")
+    enable_docs: bool = Field(default=False, alias="ENABLE_DOCS")
+    max_audio_upload_mb: int = Field(default=25, alias="MAX_AUDIO_UPLOAD_MB")
+    encryption_key: str = Field(default="", alias="ENCRYPTION_KEY")
 
     @property
     def router_api_keys(self) -> List[str]:

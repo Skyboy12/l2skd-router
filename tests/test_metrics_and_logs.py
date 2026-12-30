@@ -91,8 +91,8 @@ def test_metrics_logs_filter_csv_and_prometheus():
         assert len(bd["added"]) == 2
         assert len(bd["skipped"]) == 1
 
-        # Prometheus endpoint
-        prom = client.get("/metrics")
+        # Prometheus endpoint (requires auth when ADMIN_TOKEN is configured)
+        prom = client.get("/metrics", headers=headers)
         assert prom.status_code == 200
         assert "l2skd_up 1" in prom.text
         assert "l2skd_requests_24h 2" in prom.text

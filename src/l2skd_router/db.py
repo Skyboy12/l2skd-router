@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 import threading
 import time
@@ -14,6 +17,57 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+_ENC_PREFIX = "enc:v1:"
+
+
+def _derive_enc_keys(secret: str) -> Tuple[bytes, bytes]:
+    raw = secret.encode("utf-8")
+    enc_key = hashlib.sha256(b"l2skd:enc:v1:" + raw).digest()
+    mac_key = hashlib.sha256(b"l2skd:mac:v1:" + raw).digest()
+    return enc_key, mac_key
+
+
+def _xor_keystream(data: bytes, enc_key: bytes, nonce: bytes) -> bytes:
+    out = bytearray(len(data))
+    counter = 0
+    offset = 0
+    while offset < len(data):
+        block = hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        take = min(len(block), len(data) - offset)
+        for i in range(take):
+            out[offset + i] = data[offset + i] ^ block[i]
+        offset += take
+        counter += 1
+    return bytes(out)
+
+
+def _encrypt_with_key(plaintext: str, secret: str) -> str:
+    if not secret or plaintext.startswith(_ENC_PREFIX):
+        return plaintext
+    enc_key, mac_key = _derive_enc_keys(secret)
+    nonce = secrets.token_bytes(16)
+    ct = _xor_keystream(plaintext.encode("utf-8"), enc_key, nonce)
+    tag = hmac.new(mac_key, b"v1" + nonce + ct, hashlib.sha256).digest()
+    blob = base64.urlsafe_b64encode(nonce + ct + tag).decode("ascii")
+    return _ENC_PREFIX + blob
+
+
+def _decrypt_with_key(value: str, secret: str) -> str:
+    if not value.startswith(_ENC_PREFIX):
+        return value
+    if not secret:
+        raise ValueError("ENCRYPTION_KEY is required to decrypt stored API keys")
+    enc_key, mac_key = _derive_enc_keys(secret)
+    raw = base64.urlsafe_b64decode(value[len(_ENC_PREFIX) :].encode("ascii"))
+    if len(raw) < 48:
+        raise ValueError("Corrupted encrypted API key payload")
+    nonce = raw[:16]
+    tag = raw[-32:]
+    ct = raw[16:-32]
+    expected_tag = hmac.new(mac_key, b"v1" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ValueError("Encrypted API key integrity check failed")
+    return _xor_keystream(ct, enc_key, nonce).decode("utf-8")
 
 
 def current_pacific_day(ts: Optional[float] = None) -> str:
@@ -100,14 +154,23 @@ class ClientKeyRecord:
 class RouterDB:
     """Thread-safe SQLite repository using WAL mode."""
 
-    def __init__(self, db_path: str = "./data/router.db") -> None:
+    def __init__(self, db_path: str = "./data/router.db", encryption_key: str = "") -> None:
         self.db_path = db_path
+        self._encryption_key = (encryption_key or "").strip()
+        self._last_quota_prune_ts = 0.0
+        self._quota_writes_since_prune = 0
+        self._last_log_prune_ts = 0.0
+        self._log_writes_since_prune = 0
+        self._last_audit_prune_ts = 0.0
+        self._audit_writes_since_prune = 0
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        if self._encryption_key:
+            self._migrate_encrypt_keys()
 
     def close(self) -> None:
         with self._lock:
@@ -250,6 +313,17 @@ class RouterDB:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_sessions (
+                    session_key TEXT PRIMARY KEY,
+                    model_id TEXT NOT NULL,
+                    resumption_handle TEXT NOT NULL,
+                    sent_turns_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
             self._conn.commit()
             self._migrate_existing_tables()
             cur.execute(
@@ -282,6 +356,28 @@ class RouterDB:
             )
         self._conn.commit()
 
+    def _migrate_encrypt_keys(self) -> None:
+        if not self._encryption_key:
+            return
+        with self._lock:
+            rows = self._conn.execute("SELECT id, api_key FROM api_keys").fetchall()
+            updated = 0
+            for r in rows:
+                val = str(r["api_key"])
+                if not val.startswith(_ENC_PREFIX):
+                    enc_val = _encrypt_with_key(val, self._encryption_key)
+                    self._conn.execute(
+                        "UPDATE api_keys SET api_key = ? WHERE id = ?", (enc_val, int(r["id"]))
+                    )
+                    updated += 1
+            if updated:
+                self._conn.commit()
+
+    def _encode_api_key(self, raw_key: str) -> str:
+        if self._encryption_key:
+            return _encrypt_with_key(raw_key, self._encryption_key)
+        return raw_key
+
     # --- API Keys ---
 
     def sync_env_keys(self, keys: List[str]) -> int:
@@ -302,7 +398,7 @@ class RouterDB:
                         INSERT INTO api_keys (fingerprint, label, api_key, enabled, created_at)
                         VALUES (?, ?, ?, 1, ?)
                         """,
-                        (fp, f"env-key-{idx}", clean, now),
+                        (fp, f"env-key-{idx}", self._encode_api_key(clean), now),
                     )
                     added += 1
             self._conn.commit()
@@ -325,7 +421,7 @@ class RouterDB:
                 INSERT INTO api_keys (fingerprint, label, api_key, enabled, created_at, weight)
                 VALUES (?, ?, ?, 1, ?, ?)
                 """,
-                (fp, lbl, clean, now, safe_weight),
+                (fp, lbl, self._encode_api_key(clean), now, safe_weight),
             )
             self._conn.commit()
             row = self._conn.execute(
@@ -450,13 +546,14 @@ class RouterDB:
             )
             self._conn.commit()
 
-    @staticmethod
-    def _row_to_key(row: sqlite3.Row) -> KeyRecord:
+    def _row_to_key(self, row: sqlite3.Row) -> KeyRecord:
         keys = set(row.keys())
+        stored_key = str(row["api_key"])
+        plain_key = _decrypt_with_key(stored_key, self._encryption_key)
         return KeyRecord(
             id=int(row["id"]),
             label=str(row["label"]),
-            api_key=str(row["api_key"]),
+            api_key=plain_key,
             enabled=bool(row["enabled"]),
             created_at=float(row["created_at"]),
             last_error=row["last_error"],
@@ -501,8 +598,15 @@ class RouterDB:
                 """,
                 (day, key_id, model_id, safe_tokens),
             )
-            # Prune events older than 120s periodically
-            self._conn.execute("DELETE FROM quota_events WHERE created_at < ?", (ts - 120.0,))
+            # Prune events older than 120s periodically to reduce write contention
+            self._quota_writes_since_prune += 1
+            if (
+                self._quota_writes_since_prune >= 100
+                or (ts - self._last_quota_prune_ts) >= 60.0
+            ):
+                self._conn.execute("DELETE FROM quota_events WHERE created_at < ?", (ts - 120.0,))
+                self._quota_writes_since_prune = 0
+                self._last_quota_prune_ts = ts
             self._conn.commit()
 
     def get_slot_usage(
@@ -648,13 +752,20 @@ class RouterDB:
                 ),
             )
             log_id = int(cur.lastrowid or 0)
-            # Keep last 5000 rows
-            self._conn.execute(
-                """
-                DELETE FROM request_logs
-                WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 5000)
-                """
-            )
+            # Keep last 5000 rows, pruned periodically rather than on every request
+            self._log_writes_since_prune += 1
+            if (
+                self._log_writes_since_prune >= 100
+                or (event_ts - self._last_log_prune_ts) >= 60.0
+            ):
+                self._conn.execute(
+                    """
+                    DELETE FROM request_logs
+                    WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 5000)
+                    """
+                )
+                self._log_writes_since_prune = 0
+                self._last_log_prune_ts = event_ts
             self._conn.commit()
             return log_id
 
@@ -1110,12 +1221,19 @@ class RouterDB:
                     (detail or None)[:400] if detail else None,
                 ),
             )
-            self._conn.execute(
-                """
-                DELETE FROM audit_logs
-                WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1000)
-                """
-            )
+            self._audit_writes_since_prune += 1
+            if (
+                self._audit_writes_since_prune >= 50
+                or (now - self._last_audit_prune_ts) >= 300.0
+            ):
+                self._conn.execute(
+                    """
+                    DELETE FROM audit_logs
+                    WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1000)
+                    """
+                )
+                self._audit_writes_since_prune = 0
+                self._last_audit_prune_ts = now
             self._conn.commit()
 
     def list_audit_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -1125,3 +1243,91 @@ class RouterDB:
                 "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (safe_limit,)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # --- Persistent Live API Sessions ---
+
+    def save_live_session(
+        self,
+        session_key: str,
+        model_id: str,
+        resumption_handle: str,
+        sent_turns: List[Tuple[str, str]],
+        updated_at: Optional[float] = None,
+    ) -> None:
+        ts = updated_at if updated_at is not None else time.time()
+        turns_json = json.dumps([[r, t] for r, t in sent_turns], ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO live_sessions (
+                    session_key, model_id, resumption_handle, sent_turns_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    model_id = excluded.model_id,
+                    resumption_handle = excluded.resumption_handle,
+                    sent_turns_json = excluded.sent_turns_json,
+                    updated_at = excluded.updated_at
+                """,
+                (session_key, model_id, resumption_handle, turns_json, ts),
+            )
+            self._conn.commit()
+
+    def get_live_session(
+        self,
+        session_key: str,
+        max_age_seconds: float = 5400.0,
+        now_ts: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        ts = now_ts if now_ts is not None else time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM live_sessions WHERE session_key = ?", (session_key,)
+            ).fetchone()
+            if not row:
+                return None
+            if (ts - float(row["updated_at"])) >= max_age_seconds:
+                self._conn.execute(
+                    "DELETE FROM live_sessions WHERE session_key = ?", (session_key,)
+                )
+                self._conn.commit()
+                return None
+            try:
+                raw_turns = json.loads(row["sent_turns_json"] or "[]")
+                sent_turns = [
+                    (str(item[0]), str(item[1]))
+                    for item in raw_turns
+                    if isinstance(item, (list, tuple)) and len(item) == 2
+                ]
+            except Exception:
+                sent_turns = []
+            return {
+                "session_key": str(row["session_key"]),
+                "model_id": str(row["model_id"]),
+                "resumption_handle": str(row["resumption_handle"]),
+                "sent_turns": sent_turns,
+                "updated_at": float(row["updated_at"]),
+            }
+
+    def delete_live_session(self, session_key: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM live_sessions WHERE session_key = ?", (session_key,)
+            )
+            self._conn.commit()
+
+    def clear_live_sessions(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM live_sessions")
+            self._conn.commit()
+            return cur.rowcount
+
+    def count_live_sessions(
+        self, max_age_seconds: float = 5400.0, now_ts: Optional[float] = None
+    ) -> int:
+        ts = now_ts if now_ts is not None else time.time()
+        cutoff = ts - max_age_seconds
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM live_sessions WHERE updated_at > ?", (cutoff,)
+            ).fetchone()
+            return int(row["cnt"]) if row else 0

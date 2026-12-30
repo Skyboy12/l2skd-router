@@ -557,27 +557,14 @@ async def create_response(
             }
             yield _emit("response.created", {"type": "response.created", "response": base_resp})
             yield _emit("response.in_progress", {"type": "response.in_progress", "response": base_resp})
-            yield _emit(
-                "response.output_item.added",
-                {
-                    "type": "response.output_item.added",
-                    "output_index": 0,
-                    "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
-                },
-            )
-            yield _emit(
-                "response.content_part.added",
-                {
-                    "type": "response.content_part.added",
-                    "item_id": msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "part": {"type": "output_text", "text": "", "annotations": []},
-                },
-            )
 
+            next_output_index = 0
+            msg_opened = False
+            msg_output_index: Optional[int] = None
             collected: List[str] = []
+            tool_acc: Dict[int, Dict[str, Any]] = {}
             last_usage: Dict[str, Any] = {}
+
             async for line in res.stream:
                 if not line.startswith("data:"):
                     continue
@@ -593,50 +580,223 @@ async def create_response(
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
-                delta = (choices[0].get("delta") or {}).get("content") or ""
-                if delta:
-                    collected.append(delta)
+                delta_obj = choices[0].get("delta") or {}
+                text_delta = delta_obj.get("content") or ""
+                if text_delta:
+                    if not msg_opened:
+                        msg_opened = True
+                        msg_output_index = next_output_index
+                        next_output_index += 1
+                        yield _emit(
+                            "response.output_item.added",
+                            {
+                                "type": "response.output_item.added",
+                                "output_index": msg_output_index,
+                                "item": {
+                                    "id": msg_id,
+                                    "type": "message",
+                                    "status": "in_progress",
+                                    "role": "assistant",
+                                    "content": [],
+                                },
+                            },
+                        )
+                        yield _emit(
+                            "response.content_part.added",
+                            {
+                                "type": "response.content_part.added",
+                                "item_id": msg_id,
+                                "output_index": msg_output_index,
+                                "content_index": 0,
+                                "part": {"type": "output_text", "text": "", "annotations": []},
+                            },
+                        )
+                    collected.append(text_delta)
                     yield _emit(
                         "response.output_text.delta",
                         {
                             "type": "response.output_text.delta",
                             "item_id": msg_id,
-                            "output_index": 0,
+                            "output_index": msg_output_index,
                             "content_index": 0,
-                            "delta": delta,
+                            "delta": text_delta,
                         },
                     )
 
+                for tc_delta in delta_obj.get("tool_calls") or []:
+                    if not isinstance(tc_delta, dict):
+                        continue
+                    tc_idx = int(tc_delta.get("index", 0))
+                    fn_delta = tc_delta.get("function") or {}
+                    entry = tool_acc.get(tc_idx)
+                    if entry is None:
+                        fc_item_id = f"fc_{uuid.uuid4().hex[:20]}"
+                        call_id = tc_delta.get("id") or f"call_{uuid.uuid4().hex[:16]}"
+                        fn_name = str(fn_delta.get("name") or "")
+                        out_idx = next_output_index
+                        next_output_index += 1
+                        entry = {
+                            "item_id": fc_item_id,
+                            "call_id": call_id,
+                            "name": fn_name,
+                            "output_index": out_idx,
+                            "arguments": [],
+                        }
+                        tool_acc[tc_idx] = entry
+                        yield _emit(
+                            "response.output_item.added",
+                            {
+                                "type": "response.output_item.added",
+                                "output_index": out_idx,
+                                "item": {
+                                    "id": fc_item_id,
+                                    "type": "function_call",
+                                    "status": "in_progress",
+                                    "call_id": call_id,
+                                    "name": fn_name,
+                                    "arguments": "",
+                                },
+                            },
+                        )
+                    else:
+                        if tc_delta.get("id") and not entry["call_id"]:
+                            entry["call_id"] = str(tc_delta["id"])
+                        if fn_delta.get("name") and not entry["name"]:
+                            entry["name"] = str(fn_delta["name"])
+
+                    arg_piece = fn_delta.get("arguments")
+                    if isinstance(arg_piece, str) and arg_piece:
+                        entry["arguments"].append(arg_piece)
+                        yield _emit(
+                            "response.function_call_arguments.delta",
+                            {
+                                "type": "response.function_call_arguments.delta",
+                                "item_id": entry["item_id"],
+                                "output_index": entry["output_index"],
+                                "delta": arg_piece,
+                            },
+                        )
+
             full_text = "".join(collected)
-            yield _emit(
-                "response.output_text.done",
-                {"type": "response.output_text.done", "item_id": msg_id, "output_index": 0, "content_index": 0, "text": full_text},
-            )
-            yield _emit(
-                "response.output_item.done",
-                {
-                    "type": "response.output_item.done",
-                    "output_index": 0,
-                    "item": {
-                        "id": msg_id,
-                        "type": "message",
-                        "status": "completed",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": full_text, "annotations": []}],
+            if not msg_opened and not tool_acc:
+                msg_opened = True
+                msg_output_index = next_output_index
+                next_output_index += 1
+                yield _emit(
+                    "response.output_item.added",
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": msg_output_index,
+                        "item": {
+                            "id": msg_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        },
                     },
-                },
-            )
+                )
+                yield _emit(
+                    "response.content_part.added",
+                    {
+                        "type": "response.content_part.added",
+                        "item_id": msg_id,
+                        "output_index": msg_output_index,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    },
+                )
+
+            if msg_opened and msg_output_index is not None:
+                yield _emit(
+                    "response.output_text.done",
+                    {
+                        "type": "response.output_text.done",
+                        "item_id": msg_id,
+                        "output_index": msg_output_index,
+                        "content_index": 0,
+                        "text": full_text,
+                    },
+                )
+                yield _emit(
+                    "response.content_part.done",
+                    {
+                        "type": "response.content_part.done",
+                        "item_id": msg_id,
+                        "output_index": msg_output_index,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": full_text, "annotations": []},
+                    },
+                )
+                yield _emit(
+                    "response.output_item.done",
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": msg_output_index,
+                        "item": {
+                            "id": msg_id,
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": full_text, "annotations": []}],
+                        },
+                    },
+                )
+
+            assembled_tool_calls: List[Dict[str, Any]] = []
+            for tc_idx in sorted(tool_acc.keys()):
+                entry = tool_acc[tc_idx]
+                args_str = "".join(entry["arguments"]) or "{}"
+                assembled_tool_calls.append(
+                    {
+                        "id": entry["call_id"],
+                        "type": "function",
+                        "function": {"name": entry["name"], "arguments": args_str},
+                    }
+                )
+                yield _emit(
+                    "response.function_call_arguments.done",
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "item_id": entry["item_id"],
+                        "output_index": entry["output_index"],
+                        "arguments": args_str,
+                    },
+                )
+                yield _emit(
+                    "response.output_item.done",
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": entry["output_index"],
+                        "item": {
+                            "id": entry["item_id"],
+                            "type": "function_call",
+                            "status": "completed",
+                            "call_id": entry["call_id"],
+                            "name": entry["name"],
+                            "arguments": args_str,
+                        },
+                    },
+                )
+
             final_obj = _build_response_object(
                 resp_id=resp_id,
                 created=created,
                 model=body.model,
                 output_text=full_text,
+                tool_calls=assembled_tool_calls or None,
                 usage_dict=last_usage,
                 metadata=body.metadata,
                 previous_response_id=body.previous_response_id,
             )
             if body.store is not False:
-                gw.store_response(resp_id, final_obj, messages + [{"role": "assistant", "content": full_text}])
+                assistant_msg: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": full_text or None,
+                }
+                if assembled_tool_calls:
+                    assistant_msg["tool_calls"] = assembled_tool_calls
+                gw.store_response(resp_id, final_obj, messages + [assistant_msg])
             yield _emit("response.completed", {"type": "response.completed", "response": final_obj})
             yield "data: [DONE]\n\n"
 
@@ -751,7 +911,25 @@ async def audio_transcriptions(
     client_auth: ClientAuthContext = Depends(require_client_auth),
 ):
     gw = _get_router(request)
-    audio_bytes = await file.read()
+    max_mb = max(1, int(gw.settings.max_audio_upload_mb))
+    max_bytes = max_mb * 1024 * 1024
+    buf = bytearray()
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return JSONResponse(
+                status_code=413,
+                content=openai_error_body(
+                    f"Uploaded audio file exceeds maximum size of {max_mb} MB.",
+                    error_type="invalid_request_error",
+                    param="file",
+                    code="file_too_large",
+                ),
+            )
+    audio_bytes = bytes(buf)
     if not audio_bytes:
         return JSONResponse(
             status_code=400,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import secrets
@@ -10,6 +11,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from fastapi import Header, HTTPException, Request
 
@@ -193,6 +195,73 @@ def get_admin_session_principal(request: Request) -> Optional[AdminPrincipal]:
     )
 
 
+def _verify_csrf_for_cookie_session(request: Request) -> None:
+    if request.method.upper() not in ("POST", "PUT", "PATCH", "DELETE"):
+        return
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Cross-site state-changing request blocked (CSRF protection)."},
+        )
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return
+    if origin.lower() == "null":
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Invalid Origin header blocked (CSRF protection)."},
+        )
+    origin_host = urlparse(origin).netloc.lower()
+    if not origin_host:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Invalid Origin header blocked (CSRF protection)."},
+        )
+    allowed_hosts: set[str] = set()
+    xfh = request.headers.get("x-forwarded-host", "")
+    if xfh:
+        allowed_hosts.add(xfh.split(",")[0].strip().lower())
+    host = request.headers.get("host", "")
+    if host:
+        allowed_hosts.add(host.strip().lower())
+    settings: Settings = request.app.state.settings
+    for entry in settings.cors_origins:
+        if entry == "*":
+            continue
+        parsed = urlparse(entry).netloc.lower()
+        allowed_hosts.add(parsed or entry.strip().lower())
+    if origin_host not in allowed_hosts:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Origin mismatch blocked (CSRF protection)."},
+        )
+
+
+def _extract_admin_credential(
+    x_admin_token: Optional[str],
+    authorization: Optional[str],
+) -> str:
+    provided = (x_admin_token or "").strip()
+    if provided:
+        return provided
+    if not authorization:
+        return ""
+    auth_lower = authorization.lower()
+    if auth_lower.startswith("bearer "):
+        return authorization[7:].strip()
+    if auth_lower.startswith("basic "):
+        b64_part = authorization[6:].strip()
+        try:
+            decoded = base64.b64decode(b64_part).decode("utf-8")
+        except Exception:
+            return ""
+        if ":" in decoded:
+            return decoded.split(":", 1)[1]
+        return decoded
+    return ""
+
+
 def require_admin_auth(
     request: Request,
     x_admin_token: Optional[str] = Header(default=None),
@@ -201,9 +270,10 @@ def require_admin_auth(
     settings: Settings = request.app.state.settings
     db: RouterDB = request.app.state.db
 
-    # 1. Valid session cookie
+    # 1. Valid session cookie (with CSRF check on state-changing methods)
     principal = get_admin_session_principal(request)
     if principal is not None:
+        _verify_csrf_for_cookie_session(request)
         return principal
 
     # 2. Dev mode (no admin token and no password hash set)
@@ -224,6 +294,49 @@ def require_admin_auth(
     raise HTTPException(
         status_code=401,
         detail={"error": "Authentication required. Sign in at /login or pass X-Admin-Token."},
+    )
+
+
+def require_metrics_auth(
+    request: Request,
+    x_admin_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> AdminPrincipal:
+    """Protects GET /metrics; accepts session cookie, .env ADMIN_TOKEN, or stored admin password."""
+    settings: Settings = request.app.state.settings
+    db: RouterDB = request.app.state.db
+
+    # 1. Valid session cookie
+    principal = get_admin_session_principal(request)
+    if principal is not None:
+        return principal
+
+    # 2. Dev mode (no admin token and no password hash set)
+    if not is_admin_auth_configured(settings, db):
+        return AdminPrincipal(username="admin", auth_method="dev")
+
+    # 3. X-Admin-Token, Authorization: Bearer <secret>, or Authorization: Basic <user:secret>
+    provided = _extract_admin_credential(x_admin_token, authorization)
+    if provided:
+        expected_token = settings.admin_token.strip()
+        stored_hash = db.get_setting("admin_password_hash")
+        token_ok = bool(expected_token) and secrets.compare_digest(provided, expected_token)
+        password_ok = bool(stored_hash) and verify_password(provided, stored_hash)
+        if token_ok or password_ok:
+            return AdminPrincipal(
+                username=db.get_setting("admin_username") or settings.admin_username or "admin",
+                auth_method="token",
+            )
+
+    raise HTTPException(
+        status_code=401,
+        detail={
+            "error": (
+                "Authentication required for /metrics. "
+                "Pass X-Admin-Token or Authorization: Bearer <ADMIN_TOKEN|password>."
+            )
+        },
+        headers={"WWW-Authenticate": 'Bearer realm="l2skd-metrics"'},
     )
 
 

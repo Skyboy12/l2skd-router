@@ -11,6 +11,10 @@ fi
 
 mkdir -p /opt/l2skd-router/data
 chown -R l2skd:l2skd /opt/l2skd-router
+chmod 700 /opt/l2skd-router/data
+if compgen -G "/opt/l2skd-router/data/*.db*" >/dev/null; then
+  chmod 600 /opt/l2skd-router/data/*.db*
+fi
 
 if [ ! -d /opt/l2skd-router/.venv ]; then
   python3 -m venv /opt/l2skd-router/.venv

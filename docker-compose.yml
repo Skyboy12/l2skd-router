@@ -1,0 +1,16 @@
+services:
+  l2skd-router:
+    build: .
+    container_name: l2skd-router
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DB_PATH=/app/data/router.db
+    volumes:
+      - l2skd_data:/app/data
+
+volumes:
+  l2skd_data:

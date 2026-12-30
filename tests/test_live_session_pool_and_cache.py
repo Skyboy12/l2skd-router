@@ -286,7 +286,7 @@ def test_embeddings_response_cache_bypass_and_flush():
         assert fl.json()["response_cache_entries"] == 1
 
         # Prometheus metrics reflect cache hits/misses
-        prom = client.get("/metrics").text
+        prom = client.get("/metrics", headers=adm).text
         assert "l2skd_response_cache_hits_total 1" in prom
         assert "l2skd_response_cache_misses_total 1" in prom
     db.close()

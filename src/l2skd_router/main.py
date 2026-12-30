@@ -59,7 +59,7 @@ def create_app(
             window_seconds=cfg.login_rate_limit_window_s,
         )
         app.state.client_rpm_limiter = ClientRpmLimiter()
-        app_db = db or RouterDB(cfg.db_path)
+        app_db = db or RouterDB(cfg.db_path, encryption_key=cfg.encryption_key)
         app_db.sync_env_keys(cfg.gemini_api_keys)
         app.state.db = app_db
         app_router = router or GeminiRouter(cfg, app_db)
@@ -79,6 +79,9 @@ def create_app(
             "Smart OpenAI-compatible gateway over Google AI Studio Free-tier REST Pool, "
             "Decisions API, and Live API WebSocket Bridge with round-robin balancing."
         ),
+        docs_url="/docs" if cfg.enable_docs else None,
+        redoc_url="/redoc" if cfg.enable_docs else None,
+        openapi_url="/openapi.json" if cfg.enable_docs else None,
         lifespan=lifespan,
     )
 
@@ -86,7 +89,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
-        allow_credentials=True,
+        allow_credentials=("*" not in cfg.cors_origins),
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=[

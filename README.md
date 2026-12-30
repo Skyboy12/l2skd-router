@@ -1,4 +1,4 @@
-# L2SKD OpenAI-Compatible Gemini Router (v0.3.0)
+# L2SKD OpenAI-Compatible Gemini Router (v0.3.1)
 
 Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Free-tier** high-quota models across three coordinated pools, with **round-robin load balancing**, **session-authenticated Operations Console**, **per-app client keys**, **24h metrics**, and **Prometheus `/metrics`**.
 
@@ -20,6 +20,22 @@ Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Fre
      - `gemini-3.1-flash-live-preview` (Unlimited RPM/RPD, 65K TPM)
      - `gemini-2.5-flash-native-audio-preview-12-2025` (Unlimited RPM/RPD, **1M TPM**)
    - Requests `AUDIO` + `output_audio_transcription`, discards raw PCM audio, and streams transcript deltas as OpenAI SSE `chat.completion.chunk` events.
+
+## What's New in v0.3.1
+
+- **Hardened Security & Auth:**
+  - `GET /metrics` is now protected and accepts a valid admin session cookie, `X-Admin-Token`, `Authorization: Bearer <secret>`, or `Authorization: Basic <user:secret>` matching either `.env` `ADMIN_TOKEN` or the stored `scrypt` admin password (open only in dev mode when neither is configured).
+  - CSRF protection (`Origin` / `Sec-Fetch-Site`) on cookie-authenticated state-changing `/admin/api/*` requests.
+  - `CORSMiddleware` automatically disables `allow_credentials` when `CORS_ORIGINS=*`.
+  - OpenAPI docs (`/docs`, `/redoc`, `/openapi.json`) are disabled by default (`ENABLE_DOCS=false`).
+  - Streaming audio upload cap (`MAX_AUDIO_UPLOAD_MB=25`, returns `413` when exceeded).
+  - Optional zero-dependency at-rest API key encryption (`ENCRYPTION_KEY`, `enc:v1:` authenticated format) and `chmod 700`/`600` DB hardening in `deploy/install_lxc.sh`.
+- **Reliability & Persistence:**
+  - `RestAdapter.open_stream()` now mirrors `create_completion()` by stripping `presence_penalty`/`frequency_penalty` and retrying once on HTTP 400 `"penalty is not enabled"`.
+  - `/v1/responses` streaming now emits full `function_call` item lifecycle events (`response.output_item.added`, `response.function_call_arguments.delta`, `response.function_call_arguments.done`, `response.output_item.done`) and includes tool calls in `response.completed`.
+  - Persistent `live_sessions` SQLite table so 2-hour Live API `resumption_handle` values survive router restarts.
+  - Periodic SQLite pruning (`quota_events`, `request_logs`, `audit_logs`) instead of pruning on every write.
+- **Docker & CI:** Added `Dockerfile`, `docker-compose.yml`, `.dockerignore`, and `.github/workflows/ci.yml`.
 
 ## What's New in v0.3.0
 
@@ -108,4 +124,12 @@ Every `/v1/chat/completions` response includes:
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt pytest pytest-asyncio
 .venv\Scripts\pytest -v
+```
+
+## Docker Deployment
+
+```bash
+cp .env.example .env
+# Edit .env with your ROUTER_API_KEYS, ADMIN_TOKEN, and GEMINI_API_KEYS
+docker compose up -d --build
 ```

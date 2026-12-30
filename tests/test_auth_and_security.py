@@ -62,7 +62,7 @@ def test_admin_redirect_and_login_flow_with_security_headers():
         assert client.get("/admin", follow_redirects=False).status_code == 200
         st = client.get("/admin/api/status")
         assert st.status_code == 200
-        assert st.json()["version"] == "0.3.0"
+        assert st.json()["version"] == "0.3.1"
 
         # Logout invalidates cookie
         assert client.post("/admin/api/auth/logout").status_code == 200

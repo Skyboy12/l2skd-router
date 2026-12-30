@@ -250,7 +250,7 @@ def test_cached_tokens_telemetry_in_metrics_and_prometheus():
         assert metrics["prompt_tokens"] == 200  # 100 + 100
         assert metrics["cache_hit_rate"] == 77.5
 
-        prom = client.get("/metrics").text
+        prom = client.get("/metrics", headers=adm).text
         assert 'l2skd_tokens_24h{type="cached"} 155' in prom
         assert "l2skd_cache_hit_rate_24h 77.5" in prom
         assert "l2skd_cache_affinity_entries 2" in prom

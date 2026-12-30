@@ -55,6 +55,7 @@ class GeminiRouter:
             resumption_ttl_seconds=settings.live_resumption_ttl_seconds,
             max_sessions=settings.live_pool_max_sessions,
             enable_pool=settings.enable_live_session_pool,
+            db=db,
         )
         self.embeddings_adapter = embeddings_adapter or EmbeddingsAdapter()
         self.audio_adapter = audio_adapter or AudioAdapter()

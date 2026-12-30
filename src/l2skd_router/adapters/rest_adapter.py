@@ -294,7 +294,36 @@ class RestAdapter:
         if resp.status_code >= 400:
             body_bytes = await resp.aread()
             await resp.aclose()
-            raise _classify_http_error(resp.status_code, body_bytes.decode("utf-8", "replace"))
+            body_text = body_bytes.decode("utf-8", "replace")
+            if resp.status_code == 400 and "penalty is not enabled" in body_text.lower():
+                stripped = {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in ("presence_penalty", "frequency_penalty")
+                }
+                if len(stripped) != len(payload):
+                    retry_req = self._client.build_request(
+                        "POST", url, headers=headers, json=stripped
+                    )
+                    try:
+                        resp = await self._client.send(retry_req, stream=True)
+                    except httpx.HTTPError as exc:
+                        raise UpstreamError(
+                            f"Network error retrying Gemini REST stream: {exc}",
+                            status_code=502,
+                            retryable=True,
+                            raw_body=str(exc),
+                        ) from exc
+                    if resp.status_code >= 400:
+                        retry_bytes = await resp.aread()
+                        await resp.aclose()
+                        raise _classify_http_error(
+                            resp.status_code, retry_bytes.decode("utf-8", "replace")
+                        )
+                else:
+                    raise _classify_http_error(resp.status_code, body_text)
+            else:
+                raise _classify_http_error(resp.status_code, body_text)
 
         line_iter = resp.aiter_lines()
         usage_stats = {"prompt": 0, "completion": 0, "cached": 0}

@@ -27,6 +27,7 @@ from ..auth import (
     is_https_request,
     mint_client_api_key,
     require_admin_auth,
+    require_metrics_auth,
     verify_admin_credentials,
 )
 from ..config import GEMINI_V1BETA_BASE_URL
@@ -78,7 +79,10 @@ async def health(request: Request) -> Dict[str, Any]:
 
 
 @router.get("/metrics", response_class=PlainTextResponse)
-async def prometheus_metrics(request: Request) -> PlainTextResponse:
+async def prometheus_metrics(
+    request: Request,
+    _: AdminPrincipal = Depends(require_metrics_auth),
+) -> PlainTextResponse:
     gw = _get_router(request)
     started_at = getattr(request.app.state, "started_at", time.time())
     keys = gw.db.list_keys(enabled_only=False)

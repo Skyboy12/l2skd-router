@@ -223,7 +223,7 @@
     const s = state.status;
     const m = state.metrics;
     if (!s || !m) return;
-    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.3.0");
+    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.3.1");
     document.getElementById("badge-strategy").textContent = (s.config && s.config.lb_strategy) || "round_robin";
     document.getElementById("badge-keys").textContent = s.active_keys + " / " + s.total_keys + " keys";
     document.getElementById("badge-reset").textContent = "PT Reset: " + fmtCountdown(s.next_pacific_reset_ts);
