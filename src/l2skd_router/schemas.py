@@ -79,6 +79,9 @@ class UpdateConfigRequest(BaseModel):
     lb_strategy: Optional[LoadBalanceStrategy] = None
     enable_model_round_robin: Optional[bool] = None
     enable_cache_affinity: Optional[bool] = None
+    enable_live_session_pool: Optional[bool] = None
+    enable_response_cache: Optional[bool] = None
+    enable_chat_response_cache: Optional[bool] = None
     prefer_live_for_plain_text: Optional[bool] = None
 
 

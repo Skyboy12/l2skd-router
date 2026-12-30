@@ -32,6 +32,7 @@ class ModelSpec:
     live_supports_thinking: bool = False
     live_default_thinking_level: Optional[str] = None
     live_supports_history_config: bool = False
+    live_supports_session_resumption: bool = True
     owned_by: str = "google"
     notes: str = ""
     aliases: tuple[str, ...] = field(default_factory=tuple)
@@ -476,6 +477,12 @@ class Settings(BaseSettings):
     enable_model_round_robin: bool = Field(default=True, alias="ENABLE_MODEL_ROUND_ROBIN")
     enable_cache_affinity: bool = Field(default=True, alias="ENABLE_CACHE_AFFINITY")
     cache_affinity_ttl_seconds: int = Field(default=600, alias="CACHE_AFFINITY_TTL_SECONDS")
+    enable_live_session_pool: bool = Field(default=True, alias="ENABLE_LIVE_SESSION_POOL")
+    live_session_idle_ttl_seconds: int = Field(default=120, alias="LIVE_SESSION_IDLE_TTL_SECONDS")
+    live_resumption_ttl_seconds: int = Field(default=5400, alias="LIVE_RESUMPTION_TTL_SECONDS")
+    live_pool_max_sessions: int = Field(default=8, alias="LIVE_POOL_MAX_SESSIONS")
+    enable_response_cache: bool = Field(default=True, alias="ENABLE_RESPONSE_CACHE")
+    enable_chat_response_cache: bool = Field(default=False, alias="ENABLE_CHAT_RESPONSE_CACHE")
     prefer_live_for_plain_text: bool = Field(default=True, alias="PREFER_LIVE_FOR_PLAIN_TEXT")
     enable_decision_classifier: bool = Field(default=True, alias="ENABLE_DECISION_CLASSIFIER")
     enable_live_fallback: bool = Field(default=True, alias="ENABLE_LIVE_FALLBACK")

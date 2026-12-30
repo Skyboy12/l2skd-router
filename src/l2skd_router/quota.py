@@ -125,6 +125,8 @@ def compute_affinity_key(
     requested_model: str,
     request_body: Dict[str, Any],
     est_tokens: int = 0,
+    *,
+    always_pin: bool = False,
 ) -> Optional[str]:
     """Computes a stable prefix-affinity key for implicit/explicit cache sticking."""
     cc = _extract_cached_content_id(request_body)
@@ -149,7 +151,8 @@ def compute_affinity_key(
             non_system.append(msg)
 
     should_pin = (
-        len(non_system) >= 2
+        always_pin
+        or len(non_system) >= 2
         or bool(system_texts)
         or bool(tools)
         or est_tokens >= 1024
@@ -361,11 +364,58 @@ class QuotaScheduler:
             return []
 
         norm_strategy = strategy if strategy in VALID_STRATEGIES else "round_robin"
+
+        # Fast-path: check prefix-sticky affinity BEFORE advancing RR cursors so affinity hits
+        # do not perturb round-robin distribution for unrelated concurrent sessions.
+        pinned_slot_first: Optional[CandidateSlot] = None
+        if affinity_key:
+            pinned = self.get_affinity(affinity_key, now_ts=ts)
+            if pinned is not None:
+                pinned_key_id, pinned_model_id = pinned
+                key_map = {k.id: k for k in keys}
+                pk = key_map.get(pinned_key_id)
+                pm = next((m for m in models if m.id == pinned_model_id), None)
+                if pk is not None and pm is not None and pk.consecutive_errors < 3:
+                    caps_ok = (
+                        not enforce_capabilities
+                        or (
+                            (not require_tools or pm.supports_tools)
+                            and (not require_json or pm.supports_json_schema)
+                            and (not require_vision or pm.supports_vision)
+                        )
+                    )
+                    if caps_ok and self.db.get_cooldown(pk.id, pm.id, now_ts=ts) is None:
+                        rpm_u, tpm_u, rpd_u, _ = self.db.get_slot_usage(pk.id, pm.id, now_ts=ts)
+                        rpm_lim = pm.effective_rpm_limit()
+                        tpm_lim = pm.effective_tpm_limit()
+                        rpd_lim = pm.effective_rpd_limit()
+                        if (
+                            (rpm_lim is None or rpm_u < rpm_lim)
+                            and (rpd_lim is None or rpd_u < rpd_lim)
+                            and (tpm_lim is None or (tpm_u + est_tokens) <= tpm_lim)
+                        ):
+                            rpm_ratio = (rpm_u / rpm_lim) if rpm_lim else 0.0
+                            tpm_ratio = ((tpm_u + est_tokens) / tpm_lim) if tpm_lim else 0.0
+                            rpd_ratio = (rpd_u / rpd_lim) if rpd_lim else 0.0
+                            pinned_slot_first = CandidateSlot(
+                                key=pk,
+                                model=pm,
+                                rpm_used=rpm_u,
+                                tpm_used=tpm_u,
+                                rpd_used=rpd_u,
+                                load_score=max(rpm_ratio, tpm_ratio) * 0.65 + rpd_ratio * 0.35,
+                            )
+
         ordered_models = self._order_tier_models(
-            models, model_round_robin=model_round_robin, strategy=norm_strategy
+            models,
+            model_round_robin=model_round_robin and pinned_slot_first is None,
+            strategy=norm_strategy,
         )
 
         candidates: List[CandidateSlot] = []
+        if pinned_slot_first is not None:
+            candidates.append(pinned_slot_first)
+
         for model_order, spec in enumerate(ordered_models):
             if enforce_capabilities:
                 if require_tools and not spec.supports_tools:
@@ -381,6 +431,12 @@ class QuotaScheduler:
 
             tier_slots: List[CandidateSlot] = []
             for key in keys:
+                if (
+                    pinned_slot_first is not None
+                    and key.id == pinned_slot_first.key.id
+                    and spec.id == pinned_slot_first.model.id
+                ):
+                    continue
                 if self.db.get_cooldown(key.id, spec.id, now_ts=ts) is not None:
                     continue
                 rpm_u, tpm_u, rpd_u, _ = self.db.get_slot_usage(key.id, spec.id, now_ts=ts)
@@ -420,7 +476,7 @@ class QuotaScheduler:
             degraded = [s for s in tier_slots if s.key.consecutive_errors >= 3]
 
             def _apply_strategy(group: List[CandidateSlot], scope_suffix: str) -> List[CandidateSlot]:
-                if len(group) <= 1:
+                if len(group) <= 1 or pinned_slot_first is not None:
                     return group
                 if norm_strategy == "fill_first":
                     return sorted(group, key=lambda s: s.key.id)
@@ -433,20 +489,6 @@ class QuotaScheduler:
 
             candidates.extend(_apply_strategy(healthy, "h"))
             candidates.extend(_apply_strategy(degraded, "d"))
-
-        if affinity_key and candidates:
-            pinned = self.get_affinity(affinity_key, now_ts=ts)
-            if pinned is not None:
-                pinned_key_id, pinned_model_id = pinned
-                for idx, slot in enumerate(candidates):
-                    if (
-                        slot.key.id == pinned_key_id
-                        and slot.model.id == pinned_model_id
-                        and slot.key.consecutive_errors < 3
-                    ):
-                        if idx > 0:
-                            candidates.insert(0, candidates.pop(idx))
-                        break
 
         return candidates
 

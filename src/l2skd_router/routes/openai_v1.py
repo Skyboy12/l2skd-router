@@ -90,10 +90,20 @@ async def chat_completions(
     client_auth: ClientAuthContext = Depends(require_client_auth),
 ):
     gw = _get_router(request)
+    cache_ctrl = (request.headers.get("cache-control") or "").lower()
+    bypass_cache = "no-cache" in cache_ctrl or "no-store" in cache_ctrl
+    force_chat_cache = (request.headers.get("x-router-response-cache") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     try:
         res = await gw.route_chat_completion(
             body.model_dump(exclude_none=True),
             client_auth=client_auth,
+            bypass_response_cache=bypass_cache,
+            force_chat_cache=force_chat_cache,
         )
     except UpstreamError as exc:
         return JSONResponse(
@@ -131,10 +141,13 @@ async def embeddings(
     client_auth: ClientAuthContext = Depends(require_client_auth),
 ):
     gw = _get_router(request)
+    cache_ctrl = (request.headers.get("cache-control") or "").lower()
+    bypass_cache = "no-cache" in cache_ctrl or "no-store" in cache_ctrl
     try:
         res = await gw.route_embeddings(
             body.model_dump(exclude_none=True),
             client_auth=client_auth,
+            bypass_response_cache=bypass_cache,
         )
     except UpstreamError as exc:
         return JSONResponse(
@@ -205,6 +218,24 @@ async def decisions_proxy(
             content=openai_error_body("No enabled Gemini API keys configured.", error_type="server_error"),
         )
     model_id = body.model.replace("models/", "")
+    cache_ctrl = (request.headers.get("cache-control") or "").lower()
+    bypass_cache = "no-cache" in cache_ctrl or "no-store" in cache_ctrl
+    dec_cache_key: Optional[str] = None
+    if gw.is_response_cache_enabled() and not bypass_cache:
+        dec_cache_key = gw.response_cache.make_key(
+            "decisions",
+            {"model": model_id, "input": body.input, "questions": body.questions},
+        )
+        cached_payload = gw.response_cache.get(dec_cache_key)
+        if cached_payload is not None:
+            return JSONResponse(
+                content=cached_payload,
+                headers={
+                    "X-Router-Key": "cache",
+                    "X-Router-Selected-Model": model_id,
+                    "X-Router-Response-Cache": "hit",
+                },
+            )
     last_err: Optional[str] = None
     start = time.perf_counter()
     for key in keys:
@@ -239,9 +270,15 @@ async def decisions_proxy(
                 latency_ms=latency_ms,
             )
             payload = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
+            if dec_cache_key is not None:
+                gw.response_cache.set(dec_cache_key, payload, ttl_seconds=120)
             return JSONResponse(
                 content=payload,
-                headers={"X-Router-Key": key.label, "X-Router-Selected-Model": model_id},
+                headers={
+                    "X-Router-Key": key.label,
+                    "X-Router-Selected-Model": model_id,
+                    "X-Router-Response-Cache": "miss" if dec_cache_key is not None else "bypass",
+                },
             )
         except Exception as exc:
             last_err = str(exc)

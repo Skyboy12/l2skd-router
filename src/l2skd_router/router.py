@@ -22,6 +22,7 @@ from .quota import (
     estimate_tokens,
     inspect_request_requirements,
 )
+from .response_cache import ResponseCache
 
 
 @dataclass
@@ -48,16 +49,25 @@ class GeminiRouter:
         self.db = db
         self.scheduler = QuotaScheduler(db)
         self.rest_adapter = rest_adapter or RestAdapter(timeout_seconds=settings.rest_timeout_seconds)
-        self.live_adapter = live_adapter or LiveWsAdapter(timeout_seconds=settings.live_ws_timeout_seconds)
+        self.live_adapter = live_adapter or LiveWsAdapter(
+            timeout_seconds=settings.live_ws_timeout_seconds,
+            idle_ttl_seconds=settings.live_session_idle_ttl_seconds,
+            resumption_ttl_seconds=settings.live_resumption_ttl_seconds,
+            max_sessions=settings.live_pool_max_sessions,
+            enable_pool=settings.enable_live_session_pool,
+        )
         self.embeddings_adapter = embeddings_adapter or EmbeddingsAdapter()
         self.audio_adapter = audio_adapter or AudioAdapter()
         self.classifier = classifier or SmartClassifier(
             self.scheduler, timeout_seconds=settings.decision_timeout_seconds
         )
+        self.response_cache = ResponseCache(max_entries=1024)
 
     async def aclose(self) -> None:
         await self.rest_adapter.aclose()
         await self.embeddings_adapter.aclose()
+        if hasattr(self.live_adapter, "aclose"):
+            await self.live_adapter.aclose()
 
     def is_decision_classifier_enabled(self) -> bool:
         val = self.db.get_setting("enable_decision_classifier")
@@ -85,6 +95,24 @@ class GeminiRouter:
         val = self.db.get_setting("enable_cache_affinity")
         if val is None:
             return self.settings.enable_cache_affinity
+        return val.lower() in ("1", "true", "yes", "on")
+
+    def is_live_session_pool_enabled(self) -> bool:
+        val = self.db.get_setting("enable_live_session_pool")
+        if val is None:
+            return self.settings.enable_live_session_pool
+        return val.lower() in ("1", "true", "yes", "on")
+
+    def is_response_cache_enabled(self) -> bool:
+        val = self.db.get_setting("enable_response_cache")
+        if val is None:
+            return self.settings.enable_response_cache
+        return val.lower() in ("1", "true", "yes", "on")
+
+    def is_chat_response_cache_enabled(self) -> bool:
+        val = self.db.get_setting("enable_chat_response_cache")
+        if val is None:
+            return self.settings.enable_chat_response_cache
         return val.lower() in ("1", "true", "yes", "on")
 
     def is_prefer_live_for_plain_text_enabled(self) -> bool:
@@ -191,8 +219,10 @@ class GeminiRouter:
         strategy: str = "round_robin",
         key_label: str = "",
         cache_affinity_status: str = "off",
+        live_session_mode: Optional[str] = None,
+        response_cache_status: str = "bypass",
     ) -> Dict[str, str]:
-        return {
+        headers = {
             "X-Router-Requested-Model": requested_model,
             "X-Router-Selected-Model": selected_model,
             "X-Router-Tier": tier,
@@ -202,12 +232,19 @@ class GeminiRouter:
             "X-Router-Strategy": strategy,
             "X-Router-Key": key_label,
             "X-Router-Cache-Affinity": cache_affinity_status,
+            "X-Router-Response-Cache": response_cache_status,
         }
+        if live_session_mode:
+            headers["X-Router-Live-Session"] = live_session_mode
+        return headers
 
     async def route_chat_completion(
         self,
         request_body: Dict[str, Any],
         client_auth: Optional[ClientAuthContext] = None,
+        *,
+        bypass_response_cache: bool = False,
+        force_chat_cache: bool = False,
     ) -> RouteResponse:
         start = time.perf_counter()
         requested_model = str(request_body.get("model") or "auto")
@@ -216,6 +253,70 @@ class GeminiRouter:
 
         messages = request_body.get("messages") or []
         stream = bool(request_body.get("stream", False))
+        temp = request_body.get("temperature")
+        should_check_chat_cache = (
+            not stream
+            and not bypass_response_cache
+            and (force_chat_cache or (self.is_chat_response_cache_enabled() and temp == 0))
+        )
+        chat_cache_key: Optional[str] = None
+        if should_check_chat_cache:
+            chat_cache_key = self.response_cache.make_key(
+                "chat",
+                {
+                    "model": requested_model,
+                    "messages": messages,
+                    "tools": request_body.get("tools"),
+                    "response_format": request_body.get("response_format"),
+                    "temperature": temp,
+                    "max_tokens": request_body.get("max_tokens") or request_body.get("max_completion_tokens"),
+                },
+            )
+            cached_entry = self.response_cache.get(chat_cache_key)
+            if cached_entry is not None:
+                comp_payload, sel_model, sel_tier, sel_transport, prompt_t, comp_t = cached_entry
+                self.db.log_request(
+                    endpoint="/v1/chat/completions",
+                    requested_model=requested_model,
+                    routed_model=sel_model,
+                    tier=sel_tier,
+                    transport=sel_transport,
+                    classifier="cache",
+                    key_label="cache",
+                    client_key_name=client_name,
+                    status_code=200,
+                    latency_ms=int((time.perf_counter() - start) * 1000),
+                    prompt_tokens=prompt_t,
+                    completion_tokens=comp_t,
+                    cached_tokens=prompt_t,
+                    attempts=0,
+                )
+                headers = self._build_headers(
+                    requested_model,
+                    sel_model,
+                    sel_tier,
+                    sel_transport,
+                    "cache",
+                    0,
+                    strategy=self.get_lb_strategy(),
+                    key_label="cache",
+                    cache_affinity_status="off",
+                    response_cache_status="hit",
+                )
+                return RouteResponse(
+                    headers=headers,
+                    completion=UpstreamCompletion(
+                        payload=comp_payload,
+                        prompt_tokens=prompt_t,
+                        completion_tokens=comp_t,
+                        total_tokens=prompt_t + comp_t,
+                        cached_tokens=prompt_t,
+                        raw_model=sel_model,
+                    ),
+                )
+
+        if hasattr(self.live_adapter, "enable_pool"):
+            self.live_adapter.enable_pool = self.is_live_session_pool_enabled()
         est_tokens = estimate_tokens(messages, request_body.get("tools"))
         require_tools, require_json, require_vision = inspect_request_requirements(
             messages, request_body.get("tools"), request_body.get("response_format")
@@ -223,7 +324,12 @@ class GeminiRouter:
         strategy = self.get_lb_strategy()
         model_rr = self.is_model_round_robin_enabled()
         affinity_key = (
-            compute_affinity_key(requested_model, request_body, est_tokens=est_tokens)
+            compute_affinity_key(
+                requested_model,
+                request_body,
+                est_tokens=est_tokens,
+                always_pin=requested_model in ("unlimited-live", "live", "live-thinking"),
+            )
             if self.is_cache_affinity_enabled()
             else None
         )
@@ -309,13 +415,23 @@ class GeminiRouter:
                             )
                         self.db.record_key_latency(key.id, total_ms)
 
-                    _, sse_gen = await adapter.open_stream(
-                        api_key=key.api_key,
-                        model_spec=spec,
-                        request_body=request_body,
-                        exposed_model=requested_model,
-                        on_complete=_on_stream_done,
-                    )
+                    live_meta: Dict[str, Any] = {}
+                    stream_kwargs: Dict[str, Any] = {
+                        "api_key": key.api_key,
+                        "model_spec": spec,
+                        "request_body": request_body,
+                        "exposed_model": requested_model,
+                        "on_complete": _on_stream_done,
+                    }
+                    if spec.transport == "live-ws":
+                        stream_kwargs["meta_out"] = live_meta
+                    try:
+                        _, sse_gen = await adapter.open_stream(**stream_kwargs)
+                    except TypeError:
+                        stream_kwargs.pop("meta_out", None)
+                        _, sse_gen = await adapter.open_stream(**stream_kwargs)
+                    live_mode = live_meta.get("live_mode") if spec.transport == "live-ws" else None
+                    live_cached_tok = int(live_meta.get("cached_tokens") or 0) if spec.transport == "live-ws" else 0
                     affinity_status = (
                         "off"
                         if not affinity_key
@@ -328,7 +444,21 @@ class GeminiRouter:
                             spec.id,
                             ttl_seconds=self.settings.cache_affinity_ttl_seconds,
                         )
-                    self.db.record_usage(key.id, spec.id, est_tokens)
+                    elif spec.transport == "live-ws" and self.is_cache_affinity_enabled():
+                        fallback_aff = compute_affinity_key(
+                            requested_model,
+                            request_body,
+                            est_tokens=est_tokens,
+                            always_pin=True,
+                        )
+                        if fallback_aff:
+                            self.scheduler.set_affinity(
+                                fallback_aff,
+                                key.id,
+                                spec.id,
+                                ttl_seconds=self.settings.cache_affinity_ttl_seconds,
+                            )
+                    self.db.record_usage(key.id, spec.id, max(1, est_tokens - live_cached_tok))
                     self.db.bump_key_stats(key.id, is_error=False)
                     latency_ms = int((time.perf_counter() - start) * 1000)
                     self.db.record_key_latency(key.id, latency_ms)
@@ -344,6 +474,7 @@ class GeminiRouter:
                         status_code=200,
                         latency_ms=latency_ms,
                         prompt_tokens=est_tokens,
+                        cached_tokens=live_cached_tok,
                         attempts=attempts,
                     )
                     headers = self._build_headers(
@@ -356,6 +487,8 @@ class GeminiRouter:
                         strategy=strategy,
                         key_label=key.label,
                         cache_affinity_status=affinity_status,
+                        live_session_mode=live_mode,
+                        response_cache_status="bypass",
                     )
                     return RouteResponse(headers=headers, stream=sse_gen)
 
@@ -364,6 +497,11 @@ class GeminiRouter:
                     model_spec=spec,
                     request_body=request_body,
                     exposed_model=requested_model,
+                )
+                live_mode = (
+                    completion.extra.get("live_mode")
+                    if spec.transport == "live-ws" and isinstance(completion.extra, dict)
+                    else None
                 )
                 affinity_status = (
                     "off"
@@ -377,9 +515,36 @@ class GeminiRouter:
                         spec.id,
                         ttl_seconds=self.settings.cache_affinity_ttl_seconds,
                     )
+                elif spec.transport == "live-ws" and self.is_cache_affinity_enabled():
+                    fallback_aff = compute_affinity_key(
+                        requested_model,
+                        request_body,
+                        est_tokens=est_tokens,
+                        always_pin=True,
+                    )
+                    if fallback_aff:
+                        self.scheduler.set_affinity(
+                            fallback_aff,
+                            key.id,
+                            spec.id,
+                            ttl_seconds=self.settings.cache_affinity_ttl_seconds,
+                        )
+                if chat_cache_key is not None:
+                    self.response_cache.set(
+                        chat_cache_key,
+                        (
+                            completion.payload,
+                            spec.id,
+                            spec.tier,
+                            spec.transport,
+                            completion.prompt_tokens,
+                            completion.completion_tokens,
+                        ),
+                        ttl_seconds=300,
+                    )
                 total_tok = completion.total_tokens or est_tokens
                 latency_ms = int((time.perf_counter() - start) * 1000)
-                self.db.record_usage(key.id, spec.id, total_tok)
+                self.db.record_usage(key.id, spec.id, max(1, total_tok - completion.cached_tokens))
                 self.db.bump_key_stats(key.id, is_error=False)
                 self.db.record_key_latency(key.id, latency_ms)
                 self.db.log_request(
@@ -408,6 +573,8 @@ class GeminiRouter:
                     strategy=strategy,
                     key_label=key.label,
                     cache_affinity_status=affinity_status,
+                    live_session_mode=live_mode,
+                    response_cache_status="miss" if chat_cache_key is not None else "bypass",
                 )
                 return RouteResponse(headers=headers, completion=completion)
 
@@ -454,6 +621,8 @@ class GeminiRouter:
         self,
         request_body: Dict[str, Any],
         client_auth: Optional[ClientAuthContext] = None,
+        *,
+        bypass_response_cache: bool = False,
     ) -> RouteResponse:
         start = time.perf_counter()
         requested_model = str(request_body.get("model") or "gemini-embedding-2")
@@ -474,6 +643,58 @@ class GeminiRouter:
         spec = MODEL_CATALOG[resolved]
         inp = request_body.get("input", "")
         est_tokens = max(1, len(str(inp)) // 4)
+        use_cache = self.is_response_cache_enabled() and not bypass_response_cache
+        cache_key: Optional[str] = None
+        if use_cache:
+            cache_key = self.response_cache.make_key(
+                "embeddings",
+                {
+                    "model": spec.id,
+                    "input": inp,
+                    "dimensions": request_body.get("dimensions"),
+                    "encoding_format": request_body.get("encoding_format") or "float",
+                },
+            )
+            cached = self.response_cache.get(cache_key)
+            if cached is not None:
+                comp_payload, prompt_t = cached
+                self.db.log_request(
+                    endpoint="/v1/embeddings",
+                    requested_model=requested_model,
+                    routed_model=spec.id,
+                    tier="embeddings",
+                    transport="embeddings",
+                    classifier="cache",
+                    key_label="cache",
+                    client_key_name=client_name,
+                    status_code=200,
+                    latency_ms=int((time.perf_counter() - start) * 1000),
+                    prompt_tokens=prompt_t,
+                    cached_tokens=prompt_t,
+                    attempts=0,
+                )
+                headers = self._build_headers(
+                    requested_model,
+                    spec.id,
+                    "embeddings",
+                    "embeddings",
+                    "cache",
+                    0,
+                    strategy=self.get_lb_strategy(),
+                    key_label="cache",
+                    response_cache_status="hit",
+                )
+                return RouteResponse(
+                    headers=headers,
+                    completion=UpstreamCompletion(
+                        payload=comp_payload,
+                        prompt_tokens=prompt_t,
+                        total_tokens=prompt_t,
+                        cached_tokens=prompt_t,
+                        raw_model=spec.id,
+                    ),
+                )
+
         strategy = self.get_lb_strategy()
         candidates = self.scheduler.pick_candidates(
             [spec], est_tokens=est_tokens, enforce_capabilities=False, strategy=strategy
@@ -494,6 +715,12 @@ class GeminiRouter:
                     model_id=spec.id,
                     request_body=request_body,
                 )
+                if cache_key is not None:
+                    self.response_cache.set(
+                        cache_key,
+                        (comp.payload, comp.prompt_tokens or est_tokens),
+                        ttl_seconds=3600,
+                    )
                 latency_ms = int((time.perf_counter() - start) * 1000)
                 self.db.record_usage(slot.key.id, spec.id, comp.total_tokens or est_tokens)
                 self.db.bump_key_stats(slot.key.id, is_error=False)
@@ -521,6 +748,7 @@ class GeminiRouter:
                     idx,
                     strategy=strategy,
                     key_label=slot.key.label,
+                    response_cache_status="miss" if cache_key is not None else "bypass",
                 )
                 return RouteResponse(headers=headers, completion=comp)
             except UpstreamError as exc:

@@ -63,6 +63,18 @@ def _extract_cached_tokens(usage: Dict[str, Any]) -> int:
     return 0
 
 
+def _canonicalize_system_prefix(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Groups system/developer messages cleanly at the front to maximize implicit cache hits."""
+    sys_msgs: List[Dict[str, Any]] = []
+    other_msgs: List[Dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") in ("system", "developer"):
+            sys_msgs.append(msg)
+        else:
+            other_msgs.append(msg)
+    return sys_msgs + other_msgs if sys_msgs else other_msgs
+
+
 def prepare_rest_payload(
     request_body: Dict[str, Any],
     model_spec: ModelSpec,
@@ -99,6 +111,15 @@ def prepare_rest_payload(
 
     if not model_spec.supports_system_role:
         payload["messages"] = _fold_system_messages(payload["messages"])
+    else:
+        payload["messages"] = _canonicalize_system_prefix(payload["messages"])
+
+    if stream:
+        if isinstance(request_body.get("stream_options"), dict):
+            payload["stream_options"] = request_body["stream_options"]
+        elif model_spec.supports_tools:
+            # Auto-inject include_usage on Gemini models so streaming reports real cached_tokens
+            payload["stream_options"] = {"include_usage": True}
 
     # Passthrough Gemini-specific extensions (e.g., extra_body.google.cached_content, thinking_config)
     if isinstance(request_body.get("extra_body"), dict):

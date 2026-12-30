@@ -223,7 +223,7 @@
     const s = state.status;
     const m = state.metrics;
     if (!s || !m) return;
-    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.2.1");
+    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.2.2");
     document.getElementById("badge-strategy").textContent = (s.config && s.config.lb_strategy) || "round_robin";
     document.getElementById("badge-keys").textContent = s.active_keys + " / " + s.total_keys + " keys";
     document.getElementById("badge-reset").textContent = "PT Reset: " + fmtCountdown(s.next_pacific_reset_ts);
@@ -241,6 +241,13 @@
       " • cached " + fmtNum(m.cached_tokens) +
       " (" + (m.cache_hit_rate || 0) + "%)";
 
+    const lp = s.live_pool || {};
+    const rc = s.response_cache || {};
+    document.getElementById("cache-pool-summary").textContent =
+      "Live WS pool: " + (lp.warm_ws_sessions || 0) + " warm / " + (lp.resumption_handles || 0) +
+      " handles (w:" + (lp.ws_warm_hits || 0) + " r:" + (lp.ws_resumed_hits || 0) + " f:" + (lp.ws_fresh_connects || 0) + ")" +
+      " • Response cache: " + (rc.entries || 0) + " entries (" + (rc.hit_rate || 0) + "% hit)";
+
     renderHourlyChart(m.hourly);
     renderBars("dist-keys", m.by_key, "ok");
     renderBars("dist-models", m.by_model, "");
@@ -254,6 +261,9 @@
     });
     document.getElementById("toggle-model-rr").checked = Boolean(cfg.enable_model_round_robin);
     document.getElementById("toggle-cache-affinity").checked = Boolean(cfg.enable_cache_affinity);
+    document.getElementById("toggle-live-pool").checked = Boolean(cfg.enable_live_session_pool);
+    document.getElementById("toggle-resp-cache").checked = Boolean(cfg.enable_response_cache);
+    document.getElementById("toggle-chat-cache").checked = Boolean(cfg.enable_chat_response_cache);
     document.getElementById("toggle-prefer-live").checked = Boolean(cfg.prefer_live_for_plain_text);
     document.getElementById("toggle-live-fallback").checked = Boolean(cfg.enable_live_fallback);
     document.getElementById("toggle-decision-cls").checked = Boolean(cfg.enable_decision_classifier);
@@ -611,6 +621,21 @@
       window.location.href = "/login";
     });
 
+    document.getElementById("flush-caches-btn").addEventListener("click", async () => {
+      try {
+        const res = await api("/admin/api/cache/clear", { method: "POST" });
+        toast(
+          "Flushed cache: resp=" + res.response_cache_entries +
+          ", affinity=" + res.affinity_entries +
+          ", live_ws=" + res.live_ws_sessions,
+          "ok"
+        );
+        refreshCore();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
     document.getElementById("clear-cooldowns-btn").addEventListener("click", async () => {
       try {
         await api("/admin/api/cooldowns/clear", { method: "POST" });
@@ -629,6 +654,15 @@
     });
     document.getElementById("toggle-cache-affinity").addEventListener("change", (e) => {
       updateConfig({ enable_cache_affinity: e.target.checked });
+    });
+    document.getElementById("toggle-live-pool").addEventListener("change", (e) => {
+      updateConfig({ enable_live_session_pool: e.target.checked });
+    });
+    document.getElementById("toggle-resp-cache").addEventListener("change", (e) => {
+      updateConfig({ enable_response_cache: e.target.checked });
+    });
+    document.getElementById("toggle-chat-cache").addEventListener("change", (e) => {
+      updateConfig({ enable_chat_response_cache: e.target.checked });
     });
     document.getElementById("toggle-prefer-live").addEventListener("change", (e) => {
       updateConfig({ prefer_live_for_plain_text: e.target.checked });
@@ -759,6 +793,8 @@
           "X-Router-Strategy",
           "X-Router-Key",
           "X-Router-Cache-Affinity",
+          "X-Router-Live-Session",
+          "X-Router-Response-Cache",
           "X-Router-Attempts",
         ].forEach((h) => {
           const val = resp.headers.get(h);

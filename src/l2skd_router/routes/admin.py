@@ -68,6 +68,8 @@ async def health(request: Request) -> Dict[str, Any]:
         "lb_strategy": gw.get_lb_strategy(),
         "model_round_robin_enabled": gw.is_model_round_robin_enabled(),
         "cache_affinity_enabled": gw.is_cache_affinity_enabled(),
+        "live_session_pool_enabled": gw.is_live_session_pool_enabled(),
+        "response_cache_enabled": gw.is_response_cache_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "decision_classifier_enabled": gw.is_decision_classifier_enabled(),
         "live_fallback_enabled": gw.is_live_fallback_enabled(),
@@ -112,13 +114,39 @@ async def prometheus_metrics(request: Request) -> PlainTextResponse:
         "# HELP l2skd_cache_affinity_entries Active prefix-sticky cache affinity bindings.",
         "# TYPE l2skd_cache_affinity_entries gauge",
         f"l2skd_cache_affinity_entries {gw.scheduler.affinity_count()}",
+    ]
+    live_stats = gw.live_adapter.pool_stats() if hasattr(gw.live_adapter, "pool_stats") else {}
+    rc_stats = gw.response_cache.stats()
+    lines.extend(
+        [
+            "# HELP l2skd_live_ws_sessions_warm Currently open warm Live API WebSocket sessions.",
+            "# TYPE l2skd_live_ws_sessions_warm gauge",
+            f"l2skd_live_ws_sessions_warm {live_stats.get('warm_ws_sessions', 0)}",
+            "# HELP l2skd_live_ws_resumption_handles Stored Live API session resumption handles.",
+            "# TYPE l2skd_live_ws_resumption_handles gauge",
+            f"l2skd_live_ws_resumption_handles {live_stats.get('resumption_handles', 0)}",
+            "# HELP l2skd_live_ws_hits_total Live API WebSocket session mode counts.",
+            "# TYPE l2skd_live_ws_hits_total counter",
+            f'l2skd_live_ws_hits_total{{mode="warm"}} {live_stats.get("ws_warm_hits", 0)}',
+            f'l2skd_live_ws_hits_total{{mode="resumed"}} {live_stats.get("ws_resumed_hits", 0)}',
+            f'l2skd_live_ws_hits_total{{mode="fresh"}} {live_stats.get("ws_fresh_connects", 0)}',
+            "# HELP l2skd_response_cache_hits_total Deterministic response cache hits.",
+            "# TYPE l2skd_response_cache_hits_total counter",
+            f"l2skd_response_cache_hits_total {rc_stats.get('hits', 0)}",
+            "# HELP l2skd_response_cache_misses_total Deterministic response cache misses.",
+            "# TYPE l2skd_response_cache_misses_total counter",
+            f"l2skd_response_cache_misses_total {rc_stats.get('misses', 0)}",
+        ]
+    )
+    lines.extend(
+        [
         "# HELP l2skd_latency_ms_24h Request latency percentiles over 24h.",
         "# TYPE l2skd_latency_ms_24h gauge",
         f'l2skd_latency_ms_24h{{quantile="0.5"}} {metrics_24h["latency_p50_ms"]}',
         f'l2skd_latency_ms_24h{{quantile="0.95"}} {metrics_24h["latency_p95_ms"]}',
         "# HELP l2skd_key_requests_total Cumulative requests per Gemini key.",
         "# TYPE l2skd_key_requests_total counter",
-    ]
+    ])
     for k in keys:
         lbl = _prom_escape(k.label)
         lines.append(f'l2skd_key_requests_total{{key="{lbl}"}} {k.total_requests}')
@@ -336,6 +364,9 @@ async def admin_status(
         "lb_strategy": gw.get_lb_strategy(),
         "enable_model_round_robin": gw.is_model_round_robin_enabled(),
         "enable_cache_affinity": gw.is_cache_affinity_enabled(),
+        "enable_live_session_pool": gw.is_live_session_pool_enabled(),
+        "enable_response_cache": gw.is_response_cache_enabled(),
+        "enable_chat_response_cache": gw.is_chat_response_cache_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "enable_decision_classifier": gw.is_decision_classifier_enabled(),
         "enable_live_fallback": gw.is_live_fallback_enabled(),
@@ -343,6 +374,8 @@ async def admin_status(
         "decision_timeout_seconds": gw.settings.decision_timeout_seconds,
     }
     snap["cache_affinity_entries"] = gw.scheduler.affinity_count()
+    snap["live_pool"] = gw.live_adapter.pool_stats() if hasattr(gw.live_adapter, "pool_stats") else {}
+    snap["response_cache"] = gw.response_cache.stats()
     snap["keys"] = [k.public_dict() for k in gw.db.list_keys(enabled_only=False)]
     snap["client_keys_count"] = len(gw.db.list_client_keys())
     return snap
@@ -365,6 +398,9 @@ async def admin_get_config(
         "lb_strategy": gw.get_lb_strategy(),
         "enable_model_round_robin": gw.is_model_round_robin_enabled(),
         "enable_cache_affinity": gw.is_cache_affinity_enabled(),
+        "enable_live_session_pool": gw.is_live_session_pool_enabled(),
+        "enable_response_cache": gw.is_response_cache_enabled(),
+        "enable_chat_response_cache": gw.is_chat_response_cache_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "enable_decision_classifier": gw.is_decision_classifier_enabled(),
         "enable_live_fallback": gw.is_live_fallback_enabled(),
@@ -392,6 +428,18 @@ async def admin_update_config(
         val = "true" if body.enable_cache_affinity else "false"
         gw.db.set_setting("enable_cache_affinity", val)
         changes.append(f"cache_affinity={val}")
+    if body.enable_live_session_pool is not None:
+        val = "true" if body.enable_live_session_pool else "false"
+        gw.db.set_setting("enable_live_session_pool", val)
+        changes.append(f"live_session_pool={val}")
+    if body.enable_response_cache is not None:
+        val = "true" if body.enable_response_cache else "false"
+        gw.db.set_setting("enable_response_cache", val)
+        changes.append(f"response_cache={val}")
+    if body.enable_chat_response_cache is not None:
+        val = "true" if body.enable_chat_response_cache else "false"
+        gw.db.set_setting("enable_chat_response_cache", val)
+        changes.append(f"chat_response_cache={val}")
     if body.prefer_live_for_plain_text is not None:
         val = "true" if body.prefer_live_for_plain_text else "false"
         gw.db.set_setting("prefer_live_for_plain_text", val)
@@ -584,6 +632,32 @@ async def admin_clear_cooldowns(
         ip=get_client_ip(request),
     )
     return {"cleared": True}
+
+
+@router.post("/admin/api/cache/clear")
+async def admin_clear_caches(
+    request: Request,
+    principal: AdminPrincipal = Depends(require_admin_auth),
+):
+    gw = _get_router(request)
+    resp_cleared = gw.response_cache.clear()
+    affinity_cleared = gw.scheduler.affinity_count()
+    gw.scheduler.clear_affinity()
+    live_cleared = (
+        await gw.live_adapter.clear_pool() if hasattr(gw.live_adapter, "clear_pool") else 0
+    )
+    gw.db.log_audit(
+        actor=principal.username,
+        action="caches_flushed",
+        ip=get_client_ip(request),
+        detail=f"response={resp_cleared}, affinity={affinity_cleared}, live_ws={live_cleared}",
+    )
+    return {
+        "cleared": True,
+        "response_cache_entries": resp_cleared,
+        "affinity_entries": affinity_cleared,
+        "live_ws_sessions": live_cleared,
+    }
 
 
 # --- Per-App Client API Keys ---

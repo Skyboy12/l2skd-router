@@ -1,4 +1,4 @@
-# L2SKD OpenAI-Compatible Gemini Router (v0.2.1)
+# L2SKD OpenAI-Compatible Gemini Router (v0.2.2)
 
 Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Free-tier** high-quota models across three coordinated pools, with **round-robin load balancing**, **session-authenticated Operations Console**, **per-app client keys**, **24h metrics**, and **Prometheus `/metrics`**.
 
@@ -20,6 +20,13 @@ Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Fre
      - `gemini-3.1-flash-live-preview` (Unlimited RPM/RPD, 65K TPM)
      - `gemini-2.5-flash-native-audio-preview-12-2025` (Unlimited RPM/RPD, **1M TPM**)
    - Requests `AUDIO` + `output_audio_transcription`, discards raw PCM audio, and streams transcript deltas as OpenAI SSE `chat.completion.chunk` events.
+
+## What's New in v0.2.2
+
+- **Stateful Live API WS Pool + Resumption + Compression (`ENABLE_LIVE_SESSION_POOL=true`):** Keeps active `BidiGenerateContent` WebSockets warm (`120s` idle TTL), diffs OpenAI `messages[]` to send **delta-only** turns, preserves server **Session Resumption** handles (`2h` valid, survives ~10m WS resets & `GoAway`), and enables sliding-window **Context Window Compression**. Reports `X-Router-Live-Session` (`ws_warm`, `ws_resumed`, `ws_fresh`).
+- **Deterministic Response Cache (`ENABLE_RESPONSE_CACHE=true`):** In-memory LRU+TTL cache for `/v1/embeddings` (`1h` TTL), `/v1/decisions` (`2m` TTL), and opt-in `temperature=0` non-streaming chat. Reports `X-Router-Response-Cache` (`hit`/`miss`/`bypass`).
+- **REST Caching Polish:** Canonicalizes `system` messages at the front for Gemini implicit cache hits and auto-injects `stream_options.include_usage=true` on Gemini REST streams.
+- **Flush Endpoint & Metrics:** `POST /admin/api/cache/clear`, Dashboard Live Pool summary strip, and Prometheus gauges/counters for warm sessions, resumption handles, and response cache hit/miss.
 
 ## What's New in v0.2.1
 
@@ -83,6 +90,8 @@ Every `/v1/chat/completions` response includes:
 - `X-Router-Strategy`
 - `X-Router-Key`
 - `X-Router-Cache-Affinity` (`hit`, `miss`, or `off`)
+- `X-Router-Live-Session` (`ws_warm`, `ws_resumed`, or `ws_fresh` for `live-ws`)
+- `X-Router-Response-Cache` (`hit`, `miss`, or `bypass`)
 
 ## Local Development & Tests
 
