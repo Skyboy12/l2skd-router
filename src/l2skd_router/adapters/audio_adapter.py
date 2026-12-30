@@ -9,16 +9,42 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import shutil
 import subprocess
 import wave
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
+import httpx
 from google import genai
 from google.genai import types
 
+from ..config import GEMINI_V1BETA_BASE_URL
 from .base import UpstreamError
+
+OPENAI_VOICE_MAP: Dict[str, str] = {
+    "alloy": "Kore",
+    "ash": "Fenrir",
+    "ballad": "Aoede",
+    "coral": "Leda",
+    "echo": "Puck",
+    "fable": "Charon",
+    "nova": "Zephyr",
+    "onyx": "Orus",
+    "sage": "Kore",
+    "shimmer": "Aoede",
+    "verse": "Puck",
+}
+
+FORMAT_MIME_MAP: Dict[str, str] = {
+    "mp3": "audio/mpeg",
+    "opus": "audio/opus",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+    "wav": "audio/wav",
+    "pcm": "audio/pcm",
+}
 
 
 def _wav_bytes_to_pcm16k(audio_bytes: bytes) -> Optional[bytes]:
@@ -178,3 +204,106 @@ class AudioAdapter:
                 retryable=True,
                 raw_body=str(exc),
             ) from exc
+
+    async def synthesize_speech(
+        self,
+        *,
+        api_key: str,
+        model_id: str,
+        text: str,
+        voice: str = "alloy",
+        response_format: str = "mp3",
+        instructions: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
+        """Synthesizes speech via Gemini 3.8 TTS Interactions API (v1beta)."""
+        mapped_voice = OPENAI_VOICE_MAP.get((voice or "alloy").strip().lower(), voice or "Kore")
+        content_item: Dict[str, Any] = {"type": "text", "text": text}
+        if instructions and instructions.strip():
+            content_item["annotations"] = [
+                {"type": "speech_metadata", "style": instructions.strip()[:300]}
+            ]
+        payload = {
+            "model": model_id,
+            "input": [{"type": "user_input", "content": [content_item]}],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": mapped_voice}]},
+        }
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_seconds, connect=15.0)) as client:
+                resp = await client.post(
+                    f"{GEMINI_V1BETA_BASE_URL}/interactions",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                f"Network error contacting Gemini TTS API: {exc}",
+                status_code=502,
+                retryable=True,
+                raw_body=str(exc),
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise UpstreamError(
+                f"TTS ({model_id}) returned HTTP {resp.status_code}: {resp.text[:300]}",
+                status_code=resp.status_code,
+                retryable=resp.status_code in (404, 429, 500, 502, 503, 504),
+                raw_body=resp.text[:600],
+            )
+
+        data = resp.json()
+        audio_b64: Optional[str] = None
+        for step in data.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            for item in step.get("content") or []:
+                if isinstance(item, dict) and item.get("type") == "audio" and item.get("data"):
+                    audio_b64 = str(item["data"])
+        if not audio_b64:
+            for item in data.get("outputs") or []:
+                if isinstance(item, dict) and item.get("type") == "audio" and item.get("data"):
+                    audio_b64 = str(item["data"])
+        if not audio_b64:
+            raise UpstreamError(
+                f"TTS ({model_id}) returned no audio data",
+                status_code=502,
+                retryable=True,
+            )
+
+        wav_bytes = base64.b64decode(audio_b64)
+        fmt = (response_format or "mp3").lower()
+        if fmt == "wav":
+            return wav_bytes, "audio/wav"
+        if fmt == "pcm":
+            if wav_bytes[:4] == b"RIFF" and len(wav_bytes) > 44:
+                return wav_bytes[44:], "audio/pcm"
+            return wav_bytes, "audio/pcm"
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return wav_bytes, "audio/wav"
+        ff_fmt = "adts" if fmt == "aac" else ("ogg" if fmt == "opus" else fmt)
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-f",
+                ff_fmt,
+                "pipe:1",
+            ],
+            input=wav_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return wav_bytes, "audio/wav"
+        return proc.stdout, FORMAT_MIME_MAP.get(fmt, "audio/mpeg")

@@ -70,6 +70,7 @@ async def health(request: Request) -> Dict[str, Any]:
         "cache_affinity_enabled": gw.is_cache_affinity_enabled(),
         "live_session_pool_enabled": gw.is_live_session_pool_enabled(),
         "response_cache_enabled": gw.is_response_cache_enabled(),
+        "fallback_unknown_model_to_auto": gw.is_fallback_unknown_model_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "decision_classifier_enabled": gw.is_decision_classifier_enabled(),
         "live_fallback_enabled": gw.is_live_fallback_enabled(),
@@ -367,6 +368,7 @@ async def admin_status(
         "enable_live_session_pool": gw.is_live_session_pool_enabled(),
         "enable_response_cache": gw.is_response_cache_enabled(),
         "enable_chat_response_cache": gw.is_chat_response_cache_enabled(),
+        "fallback_unknown_model_to_auto": gw.is_fallback_unknown_model_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "enable_decision_classifier": gw.is_decision_classifier_enabled(),
         "enable_live_fallback": gw.is_live_fallback_enabled(),
@@ -401,6 +403,7 @@ async def admin_get_config(
         "enable_live_session_pool": gw.is_live_session_pool_enabled(),
         "enable_response_cache": gw.is_response_cache_enabled(),
         "enable_chat_response_cache": gw.is_chat_response_cache_enabled(),
+        "fallback_unknown_model_to_auto": gw.is_fallback_unknown_model_enabled(),
         "prefer_live_for_plain_text": gw.is_prefer_live_for_plain_text_enabled(),
         "enable_decision_classifier": gw.is_decision_classifier_enabled(),
         "enable_live_fallback": gw.is_live_fallback_enabled(),
@@ -440,6 +443,10 @@ async def admin_update_config(
         val = "true" if body.enable_chat_response_cache else "false"
         gw.db.set_setting("enable_chat_response_cache", val)
         changes.append(f"chat_response_cache={val}")
+    if body.fallback_unknown_model_to_auto is not None:
+        val = "true" if body.fallback_unknown_model_to_auto else "false"
+        gw.db.set_setting("fallback_unknown_model_to_auto", val)
+        changes.append(f"fallback_unknown={val}")
     if body.prefer_live_for_plain_text is not None:
         val = "true" if body.prefer_live_for_plain_text else "false"
         gw.db.set_setting("prefer_live_for_plain_text", val)

@@ -9,7 +9,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 TransportType = Literal["rest", "live-ws", "embeddings", "audio", "decisions"]
-TierName = Literal["fast", "balanced", "smart", "unlimited-live", "decisions", "embeddings", "audio"]
+TierName = Literal["fast", "balanced", "smart", "unlimited-live", "decisions", "embeddings", "audio", "tts"]
 
 
 @dataclass(frozen=True)
@@ -344,6 +344,27 @@ MODEL_CATALOG: Dict[str, ModelSpec] = {
         tpm=50_000,
         rpd=None,
     ),
+    # --- Audio TTS Pool ---
+    "gemini-3.8-flash-lite-tts": ModelSpec(
+        id="gemini-3.8-flash-lite-tts",
+        display_name="Gemini 3.8 Flash-Lite TTS",
+        tier="tts",
+        transport="audio",
+        rpm=15,
+        tpm=100_000,
+        rpd=200,
+        notes="Fast low-latency TTS via Interactions API (WAV/PCM/FFmpeg mp3).",
+    ),
+    "gemini-3.8-flash-tts": ModelSpec(
+        id="gemini-3.8-flash-tts",
+        display_name="Gemini 3.8 Flash TTS",
+        tier="tts",
+        transport="audio",
+        rpm=10,
+        tpm=100_000,
+        rpd=100,
+        notes="High-fidelity expressive TTS via Interactions API.",
+    ),
 }
 
 # Ordered model pools per tier
@@ -382,6 +403,10 @@ TIER_POOLS: Dict[str, List[str]] = {
     "audio": [
         "gemini-transcribe-1",
         "gemini-transcribe-live-1",
+    ],
+    "tts": [
+        "gemini-3.8-flash-lite-tts",
+        "gemini-3.8-flash-tts",
     ],
 }
 
@@ -430,19 +455,31 @@ MODEL_ALIASES: Dict[str, List[str]] = {
     "fast": ["unlimited-live", "fast", "balanced", "smart"],
     "fast-high-quota": ["unlimited-live", "fast", "balanced", "smart"],
     "gpt-4o-mini": ["unlimited-live", "fast", "balanced", "smart"],
+    "gpt-4o-mini-2024-07-18": ["unlimited-live", "fast", "balanced", "smart"],
     "gpt-3.5-turbo": ["unlimited-live", "fast", "balanced", "smart"],
     "balanced": ["balanced", "smart", "fast", "unlimited-live"],
     "balanced-tools": ["balanced", "smart", "fast", "unlimited-live"],
     "gpt-4o": ["balanced", "smart", "fast", "unlimited-live"],
     "gpt-4.1": ["balanced", "smart", "unlimited-live"],
+    "gpt-4.1-mini": ["balanced", "smart", "fast", "unlimited-live"],
+    "gpt-4.1-nano": ["unlimited-live", "fast", "balanced", "smart"],
+    "gpt-4-turbo": ["balanced", "smart", "unlimited-live"],
+    "gpt-4": ["balanced", "smart", "unlimited-live"],
     "smart": ["smart", "balanced", "unlimited-live"],
     "smart-fallback": ["smart", "balanced", "unlimited-live"],
+    "o1": ["smart", "balanced", "unlimited-live"],
+    "o1-mini": ["smart", "balanced", "unlimited-live"],
     "o3": ["smart", "balanced", "unlimited-live"],
     "o3-mini": ["smart", "balanced", "unlimited-live"],
+    "o4-mini": ["smart", "balanced", "unlimited-live"],
     "gpt-5": ["smart", "balanced", "unlimited-live"],
     "unlimited-live": ["unlimited-live"],
     "live": ["unlimited-live"],
     "whisper-1": ["audio"],
+    "tts-1": ["tts"],
+    "tts-1-hd": ["tts"],
+    "gpt-4o-mini-tts": ["tts"],
+    "text-embedding-ada-002": ["gemini-embedding-2"],
     "text-embedding-3-small": ["gemini-embedding-2"],
     "text-embedding-3-large": ["gemini-embedding-2"],
 }
@@ -483,6 +520,9 @@ class Settings(BaseSettings):
     live_pool_max_sessions: int = Field(default=8, alias="LIVE_POOL_MAX_SESSIONS")
     enable_response_cache: bool = Field(default=True, alias="ENABLE_RESPONSE_CACHE")
     enable_chat_response_cache: bool = Field(default=False, alias="ENABLE_CHAT_RESPONSE_CACHE")
+    fallback_unknown_model_to_auto: bool = Field(
+        default=False, alias="FALLBACK_UNKNOWN_MODEL_TO_AUTO"
+    )
     prefer_live_for_plain_text: bool = Field(default=True, alias="PREFER_LIVE_FOR_PLAIN_TEXT")
     enable_decision_classifier: bool = Field(default=True, alias="ENABLE_DECISION_CLASSIFIER")
     enable_live_fallback: bool = Field(default=True, alias="ENABLE_LIVE_FALLBACK")

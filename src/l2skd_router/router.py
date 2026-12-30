@@ -62,6 +62,18 @@ class GeminiRouter:
             self.scheduler, timeout_seconds=settings.decision_timeout_seconds
         )
         self.response_cache = ResponseCache(max_entries=1024)
+        self._responses_store = ResponseCache(max_entries=512)
+
+    def store_response(self, resp_id: str, response_obj: Dict[str, Any], messages: List[Dict[str, Any]]) -> None:
+        self._responses_store.set(f"resp:{resp_id}", (response_obj, messages), ttl_seconds=3600)
+
+    def get_response(self, resp_id: str) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+        return self._responses_store.get(f"resp:{resp_id}")
+
+    def delete_response(self, resp_id: str) -> bool:
+        key = f"resp:{resp_id}"
+        with self._responses_store._lock:
+            return self._responses_store._store.pop(key, None) is not None
 
     async def aclose(self) -> None:
         await self.rest_adapter.aclose()
@@ -113,6 +125,12 @@ class GeminiRouter:
         val = self.db.get_setting("enable_chat_response_cache")
         if val is None:
             return self.settings.enable_chat_response_cache
+        return val.lower() in ("1", "true", "yes", "on")
+
+    def is_fallback_unknown_model_enabled(self) -> bool:
+        val = self.db.get_setting("fallback_unknown_model_to_auto")
+        if val is None:
+            return self.settings.fallback_unknown_model_to_auto
         return val.lower() in ("1", "true", "yes", "on")
 
     def is_prefer_live_for_plain_text_enabled(self) -> bool:
@@ -200,6 +218,36 @@ class GeminiRouter:
             spec = MODEL_CATALOG[req]
             cls = ClassificationResult(tier=spec.tier, source="explicit")
             return [spec], cls
+
+        # OpenAI dated/variant prefix matching
+        prefix_map = (
+            ("gpt-4o-mini", ["unlimited-live", "fast", "balanced", "smart"]),
+            ("gpt-4o-", ["balanced", "smart", "fast", "unlimited-live"]),
+            ("gpt-4.1-nano", ["unlimited-live", "fast", "balanced", "smart"]),
+            ("gpt-4.1-", ["balanced", "smart", "unlimited-live"]),
+            ("gpt-4-", ["balanced", "smart", "unlimited-live"]),
+            ("gpt-3.5-", ["unlimited-live", "fast", "balanced", "smart"]),
+            ("o1-", ["smart", "balanced", "unlimited-live"]),
+            ("o3-", ["smart", "balanced", "unlimited-live"]),
+            ("o4-", ["smart", "balanced", "unlimited-live"]),
+        )
+        for prefix, chain in prefix_map:
+            if req.startswith(prefix):
+                chain_copy = list(chain)
+                if not prefer_live and chain_copy[0] == "unlimited-live":
+                    chain_copy = [t for t in chain_copy if t != "unlimited-live"] + ["unlimited-live"]
+                cls = ClassificationResult(tier=chain_copy[0], source="alias")
+                return self.scheduler.build_model_list(chain_copy, allow_live=allow_live), cls
+
+        if self.is_fallback_unknown_model_enabled():
+            return await self._resolve_chat_plan(
+                "auto",
+                messages,
+                est_tokens=est_tokens,
+                require_tools=require_tools,
+                require_json=require_json,
+                require_vision=require_vision,
+            )
 
         raise UpstreamError(
             f"Model '{req}' is not configured in L2SKD Router. Call GET /v1/models for available models.",
@@ -319,7 +367,10 @@ class GeminiRouter:
             self.live_adapter.enable_pool = self.is_live_session_pool_enabled()
         est_tokens = estimate_tokens(messages, request_body.get("tools"))
         require_tools, require_json, require_vision = inspect_request_requirements(
-            messages, request_body.get("tools"), request_body.get("response_format")
+            messages,
+            request_body.get("tools"),
+            request_body.get("response_format"),
+            functions=request_body.get("functions"),
         )
         strategy = self.get_lb_strategy()
         model_rr = self.is_model_round_robin_enabled()
@@ -854,3 +905,124 @@ class GeminiRouter:
                         continue
                     raise
         raise last_err or UpstreamError("Audio transcription failed on all backends", status_code=502)
+
+    async def route_speech(
+        self,
+        *,
+        text: str,
+        requested_model: str = "tts-1",
+        voice: str = "alloy",
+        response_format: str = "mp3",
+        instructions: Optional[str] = None,
+        client_auth: Optional[ClientAuthContext] = None,
+        bypass_response_cache: bool = False,
+    ) -> Tuple[bytes, str, Dict[str, str]]:
+        start = time.perf_counter()
+        client_name = client_auth.name if client_auth else None
+        self._enforce_client_model_access(requested_model, client_auth)
+
+        # Resolve model chain
+        if requested_model in ("gemini-3.8-flash-tts", "tts-1-hd"):
+            models = [MODEL_CATALOG["gemini-3.8-flash-tts"], MODEL_CATALOG["gemini-3.8-flash-lite-tts"]]
+        elif requested_model in ("gemini-3.8-flash-lite-tts", "tts-1", "gpt-4o-mini-tts"):
+            models = [MODEL_CATALOG["gemini-3.8-flash-lite-tts"], MODEL_CATALOG["gemini-3.8-flash-tts"]]
+        else:
+            models = [MODEL_CATALOG["gemini-3.8-flash-lite-tts"], MODEL_CATALOG["gemini-3.8-flash-tts"]]
+
+        use_cache = self.is_response_cache_enabled() and not bypass_response_cache
+        cache_key: Optional[str] = None
+        if use_cache:
+            cache_key = self.response_cache.make_key(
+                "tts",
+                {
+                    "model": models[0].id,
+                    "input": text,
+                    "voice": voice.lower(),
+                    "format": response_format.lower(),
+                    "instructions": instructions or "",
+                },
+            )
+            cached = self.response_cache.get(cache_key)
+            if cached is not None:
+                audio_bytes, mime_type, sel_model = cached
+                headers = self._build_headers(
+                    requested_model,
+                    sel_model,
+                    "tts",
+                    "audio",
+                    "cache",
+                    0,
+                    strategy=self.get_lb_strategy(),
+                    key_label="cache",
+                    response_cache_status="hit",
+                )
+                return audio_bytes, mime_type, headers
+
+        strategy = self.get_lb_strategy()
+        est_tokens = max(1, len(text) // 4)
+        candidates = self.scheduler.pick_candidates(
+            models, est_tokens=est_tokens, enforce_capabilities=False, strategy=strategy
+        )
+        if not candidates:
+            raise UpstreamError(
+                "No available Gemini API key slot for TTS.",
+                status_code=429,
+                retryable=False,
+                error_type="rate_limit_error",
+            )
+
+        last_err: Optional[UpstreamError] = None
+        for idx, slot in enumerate(candidates, start=1):
+            try:
+                audio_bytes, mime_type = await self.audio_adapter.synthesize_speech(
+                    api_key=slot.key.api_key,
+                    model_id=slot.model.id,
+                    text=text,
+                    voice=voice,
+                    response_format=response_format,
+                    instructions=instructions,
+                )
+                if cache_key is not None:
+                    self.response_cache.set(
+                        cache_key, (audio_bytes, mime_type, slot.model.id), ttl_seconds=3600
+                    )
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                self.db.record_usage(slot.key.id, slot.model.id, est_tokens)
+                self.db.bump_key_stats(slot.key.id, is_error=False)
+                self.db.record_key_latency(slot.key.id, latency_ms)
+                self.db.log_request(
+                    endpoint="/v1/audio/speech",
+                    requested_model=requested_model,
+                    routed_model=slot.model.id,
+                    tier="tts",
+                    transport="audio",
+                    classifier="explicit",
+                    key_label=slot.key.label,
+                    client_key_name=client_name,
+                    status_code=200,
+                    latency_ms=latency_ms,
+                    prompt_tokens=est_tokens,
+                    attempts=idx,
+                )
+                headers = self._build_headers(
+                    requested_model,
+                    slot.model.id,
+                    "tts",
+                    "audio",
+                    "explicit",
+                    idx,
+                    strategy=strategy,
+                    key_label=slot.key.label,
+                    response_cache_status="miss" if cache_key is not None else "bypass",
+                )
+                return audio_bytes, mime_type, headers
+            except UpstreamError as exc:
+                last_err = exc
+                self.db.bump_key_stats(slot.key.id, is_error=True, last_error=exc.message)
+                if exc.retryable:
+                    self.scheduler.mark_error(
+                        slot.key.id, slot.model.id, exc.status_code, exc.raw_body or exc.message
+                    )
+                    continue
+                raise
+        raise last_err or UpstreamError("TTS synthesis failed on all backends", status_code=502)

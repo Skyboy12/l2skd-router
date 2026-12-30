@@ -1,4 +1,4 @@
-# L2SKD OpenAI-Compatible Gemini Router (v0.2.2)
+# L2SKD OpenAI-Compatible Gemini Router (v0.3.0)
 
 Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Free-tier** high-quota models across three coordinated pools, with **round-robin load balancing**, **session-authenticated Operations Console**, **per-app client keys**, **24h metrics**, and **Prometheus `/metrics`**.
 
@@ -20,6 +20,15 @@ Self-hosted OpenAI-compatible API gateway that aggregates **Google AI Studio Fre
      - `gemini-3.1-flash-live-preview` (Unlimited RPM/RPD, 65K TPM)
      - `gemini-2.5-flash-native-audio-preview-12-2025` (Unlimited RPM/RPD, **1M TPM**)
    - Requests `AUDIO` + `output_audio_transcription`, discards raw PCM audio, and streams transcript deltas as OpenAI SSE `chat.completion.chunk` events.
+
+## What's New in v0.3.0
+
+- **Complete OpenAI-Compatible Endpoint Suite:**
+  - `POST /v1/responses`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` (OpenAI Responses API with `previous_response_id` state, `tools`, `instructions`, and SSE `response.output_text.delta` / `response.completed` events).
+  - `POST /v1/completions` (Legacy Completions + FIM `suffix` autocomplete + `echo` + SSE streaming).
+  - `POST /v1/audio/speech` (OpenAI TTS mapped to Gemini 3.8 Flash-Lite/Flash TTS with OpenAI voice mapping, WAV/PCM/FFmpeg mp3, and 1h response cache).
+- **Full Chat & Client Parity:** Forwards `presence_penalty`, `frequency_penalty`, `logprobs`, `top_logprobs`, `parallel_tool_calls`; converts legacy `functions`/`function_call` to `tools`/`tool_choice`; passes `temperature`/`top_p`/`max_output_tokens`/`stop` to `LiveWsAdapter`; suppresses synthetic usage-only `choices: []` SSE chunks when client omits `include_usage`.
+- **Disconnect Cancellation & Alias Coverage:** Cancels non-stream upstream calls promptly on client disconnect; adds `text-embedding-ada-002`, `tts-1`, `tts-1-hd`, `gpt-4.1-mini/nano`, `o1`/`o4-mini`, dated OpenAI prefixes, and optional `FALLBACK_UNKNOWN_MODEL_TO_AUTO`.
 
 ## What's New in v0.2.2
 

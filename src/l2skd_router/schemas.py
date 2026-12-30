@@ -38,6 +38,62 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: Optional[str] = None
     prompt_cache_key: Optional[str] = None
     extra_body: Optional[Dict[str, Any]] = None
+    logprobs: Optional[bool] = None
+    top_logprobs: Optional[int] = None
+    functions: Optional[List[Dict[str, Any]]] = None
+    function_call: Optional[Any] = None
+
+
+class TextCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "auto"
+    prompt: Union[str, List[str]]
+    suffix: Optional[str] = None
+    max_tokens: Optional[int] = 256
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    n: Optional[int] = 1
+    stream: Optional[bool] = False
+    stream_options: Optional[Dict[str, Any]] = None
+    stop: Optional[Union[str, List[str]]] = None
+    echo: Optional[bool] = False
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    seed: Optional[int] = None
+    user: Optional[str] = None
+
+
+class ResponsesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "auto"
+    input: Union[str, List[Dict[str, Any]]]
+    instructions: Optional[str] = None
+    previous_response_id: Optional[str] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    text: Optional[Dict[str, Any]] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    max_output_tokens: Optional[int] = None
+    stream: Optional[bool] = False
+    reasoning: Optional[Dict[str, Any]] = None
+    store: Optional[bool] = True
+    metadata: Optional[Dict[str, Any]] = None
+    user: Optional[str] = None
+    prompt_cache_key: Optional[str] = None
+
+
+class SpeechRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "tts-1"
+    input: str = Field(..., min_length=1, max_length=16000)
+    voice: str = "alloy"
+    response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
+    speed: Optional[float] = 1.0
+    instructions: Optional[str] = None
 
 
 class EmbeddingRequest(BaseModel):
@@ -82,6 +138,7 @@ class UpdateConfigRequest(BaseModel):
     enable_live_session_pool: Optional[bool] = None
     enable_response_cache: Optional[bool] = None
     enable_chat_response_cache: Optional[bool] = None
+    fallback_unknown_model_to_auto: Optional[bool] = None
     prefer_live_for_plain_text: Optional[bool] = None
 
 

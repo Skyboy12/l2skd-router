@@ -102,6 +102,9 @@ def build_live_config(
     resumption_handle: Optional[str] = None,
     enable_session_resumption: bool = True,
     enable_compression: bool = True,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    max_output_tokens: Optional[int] = None,
 ) -> types.LiveConnectConfig:
     """Builds a v1beta BidiGenerateContent LiveConnectConfig safely per model."""
     kwargs: Dict[str, Any] = {
@@ -109,6 +112,12 @@ def build_live_config(
         "output_audio_transcription": types.AudioTranscriptionConfig(),
         "system_instruction": system_instruction,
     }
+    if temperature is not None:
+        kwargs["temperature"] = float(temperature)
+    if top_p is not None:
+        kwargs["top_p"] = float(top_p)
+    if max_output_tokens is not None:
+        kwargs["max_output_tokens"] = int(max_output_tokens)
 
     if model_spec.live_supports_thinking:
         level = model_spec.live_default_thinking_level or "MEDIUM"
@@ -398,6 +407,9 @@ class LiveWsAdapter:
         reasoning_effort: Optional[str],
         resumption_handle: Optional[str],
         enable_extensions: bool,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        max_output_tokens: Optional[int] = None,
     ) -> Tuple[Any, Any, bool]:
         """Opens a BidiGenerateContent WS, falling back if extensions aren't accepted."""
         try:
@@ -409,6 +421,9 @@ class LiveWsAdapter:
                 resumption_handle=resumption_handle,
                 enable_session_resumption=enable_extensions,
                 enable_compression=enable_extensions,
+                temperature=temperature,
+                top_p=top_p,
+                max_output_tokens=max_output_tokens,
             )
             cm = client.aio.live.connect(model=model_spec.id, config=config)
             ws = await cm.__aenter__()
@@ -423,6 +438,9 @@ class LiveWsAdapter:
                     resumption_handle=None,
                     enable_session_resumption=False,
                     enable_compression=False,
+                    temperature=temperature,
+                    top_p=top_p,
+                    max_output_tokens=max_output_tokens,
                 )
                 cm = client.aio.live.connect(model=model_spec.id, config=config)
                 ws = await cm.__aenter__()
@@ -504,6 +522,9 @@ class LiveWsAdapter:
         system_instruction, convo_pairs = extract_live_conversation(messages)
         first_user = next((t for r, t in convo_pairs if r == "user"), "")
         reasoning_effort = request_body.get("reasoning_effort")
+        temperature = request_body.get("temperature")
+        top_p = request_body.get("top_p")
+        max_output_tokens = request_body.get("max_completion_tokens") or request_body.get("max_tokens")
         client = self._client_factory(api_key)
         thinking_enabled = model_spec.live_supports_thinking
 
@@ -584,6 +605,9 @@ class LiveWsAdapter:
                         reasoning_effort=reasoning_effort,
                         resumption_handle=handle,
                         enable_extensions=True,
+                        temperature=temperature,
+                        top_p=top_p,
+                        max_output_tokens=max_output_tokens,
                     )
                     entry.cm = cm
                     entry.ws = ws
@@ -620,6 +644,9 @@ class LiveWsAdapter:
                     reasoning_effort=reasoning_effort,
                     resumption_handle=None,
                     enable_extensions=self.enable_pool and entry.supports_extensions,
+                    temperature=temperature,
+                    top_p=top_p,
+                    max_output_tokens=max_output_tokens,
                 )
                 entry.cm = cm
                 entry.ws = ws
@@ -739,6 +766,13 @@ class LiveWsAdapter:
             if not chunks:
                 raise
         full_text = "".join(chunks).strip()
+        stop_arg = request_body.get("stop")
+        if stop_arg:
+            stops = [stop_arg] if isinstance(stop_arg, str) else [str(s) for s in stop_arg if s]
+            for s in stops:
+                idx = full_text.find(s)
+                if idx != -1:
+                    full_text = full_text[:idx]
         if not full_text:
             raise UpstreamError(
                 f"Live API ({model_spec.id}) returned empty transcription",

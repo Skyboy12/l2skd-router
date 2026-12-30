@@ -89,7 +89,17 @@ def prepare_rest_payload(
     }
 
     # Copy safe common parameters
-    for key in ("temperature", "top_p", "stop", "seed", "n"):
+    for key in (
+        "temperature",
+        "top_p",
+        "stop",
+        "seed",
+        "n",
+        "presence_penalty",
+        "frequency_penalty",
+        "logprobs",
+        "top_logprobs",
+    ):
         if request_body.get(key) is not None:
             payload[key] = request_body[key]
 
@@ -100,8 +110,23 @@ def prepare_rest_payload(
     if model_spec.supports_tools:
         if request_body.get("tools"):
             payload["tools"] = request_body["tools"]
+        elif request_body.get("functions"):
+            # Legacy OpenAI functions -> tools conversion
+            payload["tools"] = [
+                {"type": "function", "function": fn}
+                for fn in request_body["functions"]
+                if isinstance(fn, dict)
+            ]
         if request_body.get("tool_choice") is not None:
             payload["tool_choice"] = request_body["tool_choice"]
+        elif request_body.get("function_call") is not None:
+            fc = request_body["function_call"]
+            if isinstance(fc, dict) and fc.get("name"):
+                payload["tool_choice"] = {"type": "function", "function": {"name": fc["name"]}}
+            else:
+                payload["tool_choice"] = fc
+        if request_body.get("parallel_tool_calls") is not None:
+            payload["parallel_tool_calls"] = request_body["parallel_tool_calls"]
 
     if model_spec.supports_json_schema and request_body.get("response_format") is not None:
         payload["response_format"] = request_body["response_format"]
@@ -206,6 +231,11 @@ class RestAdapter:
                 raw_body=str(exc),
             ) from exc
 
+        if resp.status_code == 400 and "penalty is not enabled" in resp.text.lower():
+            stripped = {k: v for k, v in payload.items() if k not in ("presence_penalty", "frequency_penalty")}
+            if len(stripped) != len(payload):
+                resp = await self._client.post(url, headers=headers, json=stripped)
+
         if resp.status_code >= 400:
             raise _classify_http_error(resp.status_code, resp.text)
 
@@ -269,6 +299,7 @@ class RestAdapter:
         line_iter = resp.aiter_lines()
         usage_stats = {"prompt": 0, "completion": 0, "cached": 0}
         text_chars = 0
+        client_wants_usage = bool((request_body.get("stream_options") or {}).get("include_usage"))
 
         def _rewrite_sse(line: str) -> Optional[str]:
             nonlocal text_chars
@@ -293,6 +324,9 @@ class RestAdapter:
                                 usage_stats["completion"] = ct
                             if cht > 0:
                                 usage_stats["cached"] = cht
+                            # Suppress synthetic usage-only chunk if client didn't request include_usage
+                            if not client_wants_usage and not chunk.get("choices"):
+                                return None
                         for ch in chunk.get("choices") or []:
                             delta = ch.get("delta") if isinstance(ch, dict) else None
                             if isinstance(delta, dict) and isinstance(delta.get("content"), str):

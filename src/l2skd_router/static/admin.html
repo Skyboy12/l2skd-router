@@ -13,7 +13,7 @@
         <div class="brand-mark">L2</div>
         <div>
           <div class="brand-title">L2SKD Router</div>
-          <div class="brand-sub" id="sidebar-version">v0.2.2</div>
+          <div class="brand-sub" id="sidebar-version">v0.3.0</div>
         </div>
       </div>
 
@@ -173,6 +173,14 @@
                 <div class="toggle-desc">Opt-in 5m cache for deterministic non-streaming chat requests. Off by default.</div>
               </div>
               <input type="checkbox" id="toggle-chat-cache" />
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Fallback Unknown Models to auto</div>
+                <div class="toggle-desc">Routes unrecognized OpenAI model IDs to smart auto-routing instead of returning 404.</div>
+              </div>
+              <input type="checkbox" id="toggle-fallback-unknown" />
             </div>
 
             <div class="toggle-row">

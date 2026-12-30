@@ -223,7 +223,7 @@
     const s = state.status;
     const m = state.metrics;
     if (!s || !m) return;
-    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.2.2");
+    document.getElementById("sidebar-version").textContent = "v" + (s.version || "0.3.0");
     document.getElementById("badge-strategy").textContent = (s.config && s.config.lb_strategy) || "round_robin";
     document.getElementById("badge-keys").textContent = s.active_keys + " / " + s.total_keys + " keys";
     document.getElementById("badge-reset").textContent = "PT Reset: " + fmtCountdown(s.next_pacific_reset_ts);
@@ -264,6 +264,7 @@
     document.getElementById("toggle-live-pool").checked = Boolean(cfg.enable_live_session_pool);
     document.getElementById("toggle-resp-cache").checked = Boolean(cfg.enable_response_cache);
     document.getElementById("toggle-chat-cache").checked = Boolean(cfg.enable_chat_response_cache);
+    document.getElementById("toggle-fallback-unknown").checked = Boolean(cfg.fallback_unknown_model_to_auto);
     document.getElementById("toggle-prefer-live").checked = Boolean(cfg.prefer_live_for_plain_text);
     document.getElementById("toggle-live-fallback").checked = Boolean(cfg.enable_live_fallback);
     document.getElementById("toggle-decision-cls").checked = Boolean(cfg.enable_decision_classifier);
@@ -663,6 +664,9 @@
     });
     document.getElementById("toggle-chat-cache").addEventListener("change", (e) => {
       updateConfig({ enable_chat_response_cache: e.target.checked });
+    });
+    document.getElementById("toggle-fallback-unknown").addEventListener("change", (e) => {
+      updateConfig({ fallback_unknown_model_to_auto: e.target.checked });
     });
     document.getElementById("toggle-prefer-live").addEventListener("change", (e) => {
       updateConfig({ prefer_live_for_plain_text: e.target.checked });

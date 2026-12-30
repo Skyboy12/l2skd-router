@@ -51,9 +51,10 @@ def inspect_request_requirements(
     messages: Sequence[Dict[str, Any]],
     tools: Optional[Sequence[Dict[str, Any]]] = None,
     response_format: Optional[Dict[str, Any]] = None,
+    functions: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[bool, bool, bool]:
     """Returns (require_tools, require_json_schema, require_vision)."""
-    require_tools = bool(tools)
+    require_tools = bool(tools) or bool(functions)
     require_json = False
     if isinstance(response_format, dict):
         rtype = response_format.get("type", "")
